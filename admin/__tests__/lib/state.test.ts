@@ -6,21 +6,17 @@ let projectDir: string
 const originalProjectDir = process.env.PROJECT_DIR
 let stateModule: typeof import('../../src/lib/state')
 
-beforeAll(() => {
+beforeEach(() => {
   projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'supafleet-state-'))
   process.env.PROJECT_DIR = projectDir
   jest.resetModules()
   stateModule = require('../../src/lib/state') as typeof import('../../src/lib/state')
 })
 
-afterAll(() => {
+afterEach(() => {
   if (originalProjectDir === undefined) delete process.env.PROJECT_DIR
   else process.env.PROJECT_DIR = originalProjectDir
   fs.rmSync(projectDir, { recursive: true, force: true })
-})
-
-beforeEach(() => {
-  fs.rmSync(path.join(projectDir, '.multidb'), { recursive: true, force: true })
 })
 
 const posixTest = process.platform === 'win32' ? it.skip : it
@@ -196,10 +192,12 @@ describe('persistent state', () => {
       .toHaveLength(0)
   })
 
-  posixTest('distinguishes absent state from corrupt or incomplete state', async () => {
+  posixTest('distinguishes absent state from unavailable session secrets', () => {
     expect(stateModule.readState()).toBeNull()
     expect(() => stateModule.getSessionSecret()).toThrow(stateModule.StateUnavailableError)
+  })
 
+  posixTest('rejects corrupt state', async () => {
     const directory = path.join(projectDir, '.multidb')
     fs.mkdirSync(directory, { mode: 0o700 })
     const statePath = path.join(directory, 'state.json')
@@ -210,7 +208,12 @@ describe('persistent state', () => {
       adminPasswordHash: 'replacement',
       sessionSecret: 'replacement-secret',
     }))).rejects.toBeInstanceOf(stateModule.StateUnavailableError)
+  })
 
+  posixTest('rejects incomplete state', async () => {
+    const directory = path.join(projectDir, '.multidb')
+    fs.mkdirSync(directory, { mode: 0o700 })
+    const statePath = path.join(directory, 'state.json')
     fs.writeFileSync(statePath, JSON.stringify({
       setupComplete: true,
       adminPasswordHash: 'hash',
