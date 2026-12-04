@@ -6,6 +6,8 @@ import Shell from '@/components/Shell'
 import StatusDot from '@/components/StatusDot'
 import type { ContainerStatus } from '@/lib/docker'
 
+export const dynamic = 'force-dynamic'
+
 function allRunning(containers: ContainerStatus[]) {
   return containers.every((c) => c.status === 'running')
 }

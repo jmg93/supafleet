@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
 import { readTenantConfig, deleteTenant } from '@/lib/tenant'
 import { getTenantStatus } from '@/lib/docker'
+import { hasValidOrigin } from '@/lib/csrf'
 
 type Params = { params: Promise<{ name: string }> }
 
@@ -15,6 +16,9 @@ export async function GET(_req: NextRequest, { params }: Params) {
 }
 
 export async function DELETE(req: NextRequest, { params }: Params) {
+  if (!hasValidOrigin(req)) {
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 })
+  }
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const { name } = await params
   const { dropDb = false } = await req.json().catch(() => ({}))

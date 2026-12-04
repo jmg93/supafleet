@@ -31,7 +31,13 @@ const { POST } = require('@/app/api/auth/login/route') as typeof import('@/app/a
 function makeReq(body: Record<string, unknown>, ip = '1.2.3.4'): NextRequest {
   return new NextRequest('http://localhost/api/auth/login', {
     method:  'POST',
-    headers: { 'content-type': 'application/json', 'x-forwarded-for': ip },
+    headers: {
+      host: 'localhost',
+      origin: 'http://localhost',
+      'content-type': 'application/json',
+      'x-forwarded-for': ip,
+      'x-real-ip': ip,
+    },
     body:    JSON.stringify(body),
   })
 }
@@ -93,17 +99,17 @@ describe('POST /api/auth/login', () => {
     expect(body.error).toMatch(/too many/i)
   })
 
-  // Rate limiting — IPs are isolated
-  it('does not rate-limit a different IP', async () => {
+  // Forwarding headers are not trusted as client IPs.
+  it('does not let spoofed forwarding headers bypass the rate limit', async () => {
     mockVerify.mockResolvedValue(false)
 
     for (let i = 0; i < 6; i++) {
-      await POST(makeReq({ password: 'bad' }, '10.0.0.1'))
+      await POST(makeReq({ password: 'bad' }, `10.0.0.${i + 1}`))
     }
 
     mockVerify.mockResolvedValue(true)
-    const res = await POST(makeReq({ password: 'correct' }, '10.0.0.2'))
-    expect(res.status).toBe(200)
+    const res = await POST(makeReq({ password: 'correct' }, '192.168.1.99'))
+    expect(res.status).toBe(429)
   })
 
   // Rate limiting — cleared on success
@@ -128,26 +134,31 @@ describe('POST /api/auth/login', () => {
     }
   })
 
-  // x-real-ip fallback
-  it('uses x-real-ip header when x-forwarded-for is absent', async () => {
-    mockVerify.mockResolvedValue(false)
+  it('rejects requests without a same-origin Origin header', async () => {
     const req = new NextRequest('http://localhost/api/auth/login', {
-      method:  'POST',
-      headers: { 'content-type': 'application/json', 'x-real-ip': '9.9.9.9' },
-      body:    JSON.stringify({ password: 'bad' }),
+      method: 'POST',
+      headers: { host: 'localhost', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'correct' }),
     })
-
-    // Exhaust 5 attempts from this IP via x-real-ip.
-    for (let i = 0; i < 5; i++) {
-      const r = new NextRequest('http://localhost/api/auth/login', {
-        method:  'POST',
-        headers: { 'content-type': 'application/json', 'x-real-ip': '9.9.9.9' },
-        body:    JSON.stringify({ password: 'bad' }),
-      })
-      await POST(r)
-    }
-
+    mockVerify.mockResolvedValue(true)
     const res = await POST(req)
-    expect(res.status).toBe(429)
+    expect(res.status).toBe(403)
+    expect(mockVerify).not.toHaveBeenCalled()
+  })
+
+  it('rejects an Origin from another host', async () => {
+    const req = new NextRequest('http://localhost/api/auth/login', {
+      method: 'POST',
+      headers: {
+        host: 'localhost',
+        origin: 'https://attacker.example',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ password: 'correct' }),
+    })
+    mockVerify.mockResolvedValue(true)
+    const res = await POST(req)
+    expect(res.status).toBe(403)
+    expect(mockVerify).not.toHaveBeenCalled()
   })
 })

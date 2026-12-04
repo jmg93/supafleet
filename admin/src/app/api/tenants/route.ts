@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
 import { listTenants, createTenant } from '@/lib/tenant'
+import { hasValidOrigin } from '@/lib/csrf'
 
 export async function GET() {
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -9,6 +10,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  if (!hasValidOrigin(req)) {
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 })
+  }
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const { name, siteUrl } = await req.json()

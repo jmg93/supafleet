@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
 import { readTenantConfig, restartTenantContainers, restartSingleTenantContainer, upgradeTenant } from '@/lib/tenant'
+import { hasValidOrigin } from '@/lib/csrf'
 
 type Params = { params: Promise<{ name: string }> }
 
@@ -20,6 +21,9 @@ type Service = (typeof VALID_SERVICES)[number]
  * where the tenant is down without a valid image.
  */
 export async function POST(req: NextRequest, { params }: Params) {
+  if (!hasValidOrigin(req)) {
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 })
+  }
   if (!(await isAuthenticated())) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }

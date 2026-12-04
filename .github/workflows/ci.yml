@@ -31,6 +31,160 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Build
+        run: npm run build
+
+      - name: Test standalone HTTP behavior
+        run: |
+          mkdir -p .next/standalone/.next/static .next/standalone/public
+          cp -R .next/static/. .next/standalone/.next/static/
+          cp -R public/. .next/standalone/public/
+
+          node <<'NODE'
+          const assert = require('node:assert/strict')
+          const { spawn } = require('node:child_process')
+          const { randomBytes } = require('node:crypto')
+          const fs = require('node:fs')
+          const net = require('node:net')
+          const os = require('node:os')
+          const path = require('node:path')
+
+          async function main() {
+            const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'supafleet-ci-'))
+            let server
+            let stopped
+            let serverError
+            const interrupted = new AbortController()
+            const onSigterm = () => interrupted.abort(new Error('Interrupted by SIGTERM.'))
+            const onSigint = () => interrupted.abort(new Error('Interrupted by SIGINT.'))
+            process.on('SIGTERM', onSigterm)
+            process.on('SIGINT', onSigint)
+            try {
+              assert.ok(path.isAbsolute(projectDir), 'Temporary project directory must be absolute.')
+              const checkout = fs.realpathSync(path.resolve('..'))
+              const relative = path.relative(checkout, fs.realpathSync(projectDir))
+              assert.ok(
+                relative !== '' && (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)),
+                'Temporary project directory must be outside the checkout.',
+              )
+              const port = await new Promise((resolve, reject) => {
+                const listener = net.createServer()
+                listener.once('error', reject)
+                listener.listen(0, '127.0.0.1', () => {
+                  const port = listener.address().port
+                  listener.close((error) => error ? reject(error) : resolve(port))
+                })
+              })
+              interrupted.signal.throwIfAborted()
+              const base = `http://127.0.0.1:${port}`
+              server = spawn(process.execPath, ['.next/standalone/server.js'], {
+                env: { ...process.env, PROJECT_DIR: projectDir, HOSTNAME: '127.0.0.1', PORT: String(port), NODE_ENV: 'production' },
+                stdio: 'ignore',
+              })
+              server.on('error', (error) => { serverError = error })
+              stopped = new Promise((resolve) => {
+                server.once('close', resolve)
+              })
+              const request = (route, options = {}) => fetch(`${base}${route}`, {
+                ...options,
+                redirect: 'manual',
+                signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(5000)]),
+              })
+
+              const deadline = Date.now() + 30000
+              let ready = false
+              while (Date.now() < deadline) {
+                interrupted.signal.throwIfAborted()
+                if (serverError) throw serverError
+                if (server.exitCode !== null || server.signalCode !== null) {
+                  throw new Error('Standalone server exited before becoming ready.')
+                }
+                try {
+                  await request('/api/health')
+                  ready = true
+                  break
+                } catch {
+                  interrupted.signal.throwIfAborted()
+                  await new Promise((resolve) => setTimeout(resolve, 250))
+                }
+              }
+              assert.ok(ready, 'Standalone server did not become ready within 30 seconds.')
+
+              const health = await request('/api/health')
+              assert.equal(health.status, 200, 'GET /api/health')
+              const initialSession = await request('/api/auth/session-check')
+              assert.equal(initialSession.status, 404, 'Uninitialized session status')
+              assert.equal(initialSession.headers.get('x-supafleet-session-check'), 'uninitialized')
+              const setupPage = await request('/setup')
+              assert.equal(setupPage.status, 200, 'GET /setup before initialization')
+              const script = (await setupPage.text()).match(/src="(\/_next\/static\/[^"]+\.js[^"]*)"/)
+              assert.ok(script, 'Setup page must reference a Next.js script')
+              assert.equal((await request(script[1].replace(/&amp;/g, '&'))).status, 200, 'Setup page script')
+              const root = await request('/')
+              assert.ok([301, 302, 303, 307, 308].includes(root.status), 'GET / must redirect')
+              assert.equal(new URL(root.headers.get('location'), base).pathname, '/setup')
+              assert.equal((await request('/api/tenants')).status, 401, 'GET /api/tenants before initialization')
+
+              const setup = await request('/api/setup', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', origin: base, host: `127.0.0.1:${port}` },
+                body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+              })
+              assert.equal(setup.status, 200, 'POST /api/setup')
+              const cookie = (setup.headers.get('set-cookie') || '').match(/(?:^|,\s*)(smdb_session=[^;,\s]+)/)
+              assert.ok(cookie, 'Setup must emit a session cookie')
+              const authenticated = await request('/api/auth/session-check', {
+                headers: { cookie: cookie[1] },
+              })
+              assert.equal(authenticated.status, 204, 'Authenticated session status')
+              assert.equal(authenticated.headers.get('x-supafleet-session-check'), 'authenticated')
+              const authenticatedRoot = await request('/', { headers: { cookie: cookie[1] } })
+              assert.ok([301, 302, 303, 307, 308].includes(authenticatedRoot.status), 'Authenticated GET / must redirect')
+              assert.equal(new URL(authenticatedRoot.headers.get('location'), base).pathname, '/dashboard')
+              assert.equal((await request('/api/tenants')).status, 401, 'GET /api/tenants without a cookie after setup')
+            } finally {
+              try {
+                if (server) {
+                  if (server.exitCode === null && server.signalCode === null) server.kill('SIGTERM')
+                  const killTimeout = setTimeout(() => {
+                    if (server.exitCode === null && server.signalCode === null) server.kill('SIGKILL')
+                  }, 5000)
+                  let closeTimeout
+                  try {
+                    await Promise.race([
+                      stopped,
+                      new Promise((_, reject) => {
+                        closeTimeout = setTimeout(() => reject(new Error('Standalone server did not stop.')), 10000)
+                      }),
+                    ])
+                    if (server.pid !== undefined && server.exitCode === null && server.signalCode === null) {
+                      throw new Error('Standalone server termination could not be verified.')
+                    }
+                    if (serverError) throw serverError
+                  } finally {
+                    clearTimeout(killTimeout)
+                    clearTimeout(closeTimeout)
+                  }
+                }
+              } finally {
+                try {
+                  fs.rmSync(projectDir, { recursive: true, force: true })
+                } finally {
+                  process.off('SIGTERM', onSigterm)
+                  process.off('SIGINT', onSigint)
+                }
+              }
+            }
+            interrupted.signal.throwIfAborted()
+            console.log('Standalone HTTP checks passed.')
+          }
+
+          main().catch((error) => {
+            console.error(error)
+            process.exitCode = 1
+          })
+          NODE
+
   validate-shell:
     name: Validate shell scripts
     runs-on: ubuntu-latest
