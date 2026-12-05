@@ -29,7 +29,11 @@ const { POST } = require('@/app/api/tenants/[name]/containers/route') as
 function makeReq(body: Record<string, unknown>): NextRequest {
   return new NextRequest('http://localhost/api/tenants/myapp/containers', {
     method:  'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      host: 'localhost',
+      origin: 'http://localhost',
+      'content-type': 'application/json',
+    },
     body:    JSON.stringify(body),
   })
 }
@@ -125,7 +129,11 @@ describe('unknown action', () => {
   it('returns 400 when body is not valid JSON', async () => {
     const req = new NextRequest('http://localhost/api/tenants/myapp/containers', {
       method:  'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        host: 'localhost',
+        origin: 'http://localhost',
+        'content-type': 'application/json',
+      },
       body:    'not-json',
     })
     const res = await POST(req, FAKE_PARAMS)
