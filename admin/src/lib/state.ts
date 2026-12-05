@@ -67,20 +67,13 @@ function validateState(value: unknown): AppState {
 function readStateFile(): AppState | null {
   ensureSecureDirectory()
 
-  let linkStat: fs.Stats
-  try {
-    linkStat = fs.lstatSync(STATE_PATH)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw new StateUnavailableError('Could not inspect the state file.', { cause: error })
-  }
-  if (!linkStat.isFile() || linkStat.isSymbolicLink()) {
-    throw new StateUnavailableError('The state path must be a regular file.')
+  if (!fs.constants.O_NOFOLLOW || !fs.constants.O_NONBLOCK) {
+    throw new StateUnavailableError('Secure state file opening is unavailable on this platform.')
   }
 
   let fd: number
   try {
-    fd = fs.openSync(STATE_PATH, 'r')
+    fd = fs.openSync(STATE_PATH, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw new StateUnavailableError('Could not read the state file.', { cause: error })

@@ -197,6 +197,99 @@ describe('persistent state', () => {
     expect(() => stateModule.getSessionSecret()).toThrow(stateModule.StateUnavailableError)
   })
 
+  posixTest('reads regular state and corrects its permissions', () => {
+    const directory = path.join(projectDir, '.multidb')
+    const statePath = path.join(directory, 'state.json')
+    const state = { setupComplete: true, adminPasswordHash: 'hash', sessionSecret: 'secret' }
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.writeFileSync(statePath, JSON.stringify(state))
+    fs.chmodSync(statePath, 0o644)
+
+    expect(stateModule.readState()).toEqual(state)
+    expect(fs.statSync(statePath).mode & 0o777).toBe(0o600)
+  })
+
+  posixTest('rejects a symbolic link without modifying its target', () => {
+    const directory = path.join(projectDir, '.multidb')
+    const target = path.join(projectDir, 'external-state.json')
+    const contents = JSON.stringify({ setupComplete: true, adminPasswordHash: 'hash', sessionSecret: 'secret' })
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.writeFileSync(target, contents)
+    fs.chmodSync(target, 0o644)
+    fs.symlinkSync(target, path.join(directory, 'state.json'))
+
+    expect(() => stateModule.readState()).toThrow(stateModule.StateUnavailableError)
+    expect(fs.readFileSync(target, 'utf8')).toBe(contents)
+    expect(fs.statSync(target).mode & 0o777).toBe(0o644)
+  })
+
+  posixTest('rejects a symbolic link substituted immediately before opening state', () => {
+    const directory = path.join(projectDir, '.multidb')
+    const statePath = path.join(directory, 'state.json')
+    const target = path.join(projectDir, 'external-state.json')
+    const contents = JSON.stringify({ setupComplete: true, adminPasswordHash: 'hash', sessionSecret: 'secret' })
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.writeFileSync(statePath, contents, { mode: 0o600 })
+    fs.writeFileSync(target, contents)
+    fs.chmodSync(target, 0o644)
+
+    const open = fs.openSync.bind(fs)
+    const openSpy = jest.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (file === statePath) {
+        fs.renameSync(statePath, path.join(directory, 'original-state.json'))
+        fs.symlinkSync(target, statePath)
+      }
+      return open(file, flags, mode)
+    })
+    try {
+      expect(() => stateModule.readState()).toThrow(stateModule.StateUnavailableError)
+    } finally {
+      openSpy.mockRestore()
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe(contents)
+    expect(fs.statSync(target).mode & 0o777).toBe(0o644)
+  })
+
+  posixTest('rejects a non-regular state file and closes its descriptor', () => {
+    const directory = path.join(projectDir, '.multidb')
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.mkdirSync(path.join(directory, 'state.json'), { mode: 0o700 })
+    const closeSpy = jest.spyOn(fs, 'closeSync')
+    try {
+      expect(() => stateModule.readState()).toThrow(stateModule.StateUnavailableError)
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      closeSpy.mockRestore()
+    }
+  })
+
+  posixTest('reports opening errors instead of treating state as absent', () => {
+    const openError = Object.assign(new Error('simulated open failure'), { code: 'EACCES' })
+    const openSpy = jest.spyOn(fs, 'openSync').mockImplementation(() => { throw openError })
+    try {
+      expect(() => stateModule.readState()).toThrow(stateModule.StateUnavailableError)
+      expect(() => stateModule.readState()).toThrow(expect.objectContaining({ cause: openError }))
+    } finally {
+      openSpy.mockRestore()
+    }
+  })
+
+  posixTest('closes the descriptor when securing file permissions fails', () => {
+    const directory = path.join(projectDir, '.multidb')
+    fs.mkdirSync(directory, { mode: 0o700 })
+    fs.writeFileSync(path.join(directory, 'state.json'), '{}', { mode: 0o600 })
+    const chmodError = new Error('simulated chmod failure')
+    const chmodSpy = jest.spyOn(fs, 'fchmodSync').mockImplementation(() => { throw chmodError })
+    const closeSpy = jest.spyOn(fs, 'closeSync')
+    try {
+      expect(() => stateModule.readState()).toThrow(expect.objectContaining({ cause: chmodError }))
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      chmodSpy.mockRestore()
+      closeSpy.mockRestore()
+    }
+  })
+
   posixTest('rejects corrupt state', async () => {
     const directory = path.join(projectDir, '.multidb')
     fs.mkdirSync(directory, { mode: 0o700 })
