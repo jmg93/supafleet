@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted || ${SUPAFLEET_EPHEMERAL_TEST:-} != 1 || $EUID != 0 ]]; then
+  echo "This test requires an explicitly authorized GitHub-hosted ephemeral runner and root." >&2
+  exit 1
+fi
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+unit=/run/systemd/system/supafleet-admin-firewall.service
+dropin=/run/systemd/system/docker.service.d/supafleet-admin-firewall.conf
+network=sf-h4-ci-admin
+control_network=sf-h4-ci-control
+containers=(sf-h4-ci-admin sf-h4-ci-db sf-h4-ci-peer sf-h4-ci-control)
+policy=
+installed=0
+
+for cmd in docker nft systemctl node curl timeout ip; do
+  command -v "$cmd" >/dev/null || { echo "Missing required tool: $cmd" >&2; exit 1; }
+done
+[[ -d "$root/admin/node_modules/pg" ]] || { echo "Install the existing admin dependencies first." >&2; exit 1; }
+[[ ! -e "$unit" && ! -e "$dropin" ]] || { echo "Test systemd paths already exist." >&2; exit 1; }
+existing_containers=$(docker ps -aq)
+[[ -z "$existing_containers" ]] || { echo "Refusing to restart Docker with existing containers." >&2; exit 1; }
+! ip link show sfadmin0 >/dev/null 2>&1 || { echo "sfadmin0 already exists." >&2; exit 1; }
+! nft list table bridge supafleet_admin_bridge >/dev/null 2>&1 || { echo "Bridge table already exists." >&2; exit 1; }
+! nft list table inet supafleet_admin_routed >/dev/null 2>&1 || { echo "Routed table already exists." >&2; exit 1; }
+! nft list table inet supafleet_h4_ci_dnat >/dev/null 2>&1 || { echo "Test NAT table already exists." >&2; exit 1; }
+for name in "$network" "$control_network"; do
+  ! docker network inspect "$name" >/dev/null 2>&1 || { echo "Test network already exists: $name" >&2; exit 1; }
+done
+
+cleanup() {
+  local result=$? name
+  trap - EXIT
+  set +e
+  if (( installed )); then
+    for name in "${containers[@]}"; do
+      if docker inspect "$name" >/dev/null 2>&1; then
+        docker rm -f "$name" >/dev/null || result=1
+      fi
+    done
+    for name in "$network" "$control_network"; do
+      if docker network inspect "$name" >/dev/null 2>&1; then
+        docker network rm "$name" >/dev/null || result=1
+      fi
+    done
+    if systemctl stop docker.service docker.socket && ! systemctl is-active --quiet docker.service; then
+      rm -f "$dropin"
+      systemctl stop supafleet-admin-firewall.service || result=1
+      rm -f "$unit"
+      systemctl daemon-reload || result=1
+      if nft list table bridge supafleet_admin_bridge >/dev/null 2>&1; then
+        nft delete table bridge supafleet_admin_bridge || result=1
+      fi
+      if nft list table inet supafleet_admin_routed >/dev/null 2>&1; then
+        nft delete table inet supafleet_admin_routed || result=1
+      fi
+      if nft list table inet supafleet_h4_ci_dnat >/dev/null 2>&1; then
+        nft delete table inet supafleet_h4_ci_dnat || result=1
+      fi
+      systemctl reset-failed docker.service
+      systemctl start docker.service || result=1
+    else
+      echo "Could not stop Docker; preserving the isolation rules and unit." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$policy" ]]; then rm -f "$policy" || result=1; fi
+  exit "$result"
+}
+trap cleanup EXIT
+
+policy=$(mktemp "${RUNNER_TEMP:?}/supafleet-h4-policy.XXXXXX")
+cp "$root/deploy/systemd/admin-isolation.nft" "$policy"
+systemctl stop docker.service docker.socket
+installed=1
+mkdir -p "$(dirname "$dropin")"
+sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$root/deploy/systemd/supafleet-admin-firewall.service" > "$unit"
+sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$root/deploy/systemd/docker.service.d/supafleet-admin-firewall.conf" > "$dropin"
+systemctl daemon-reload
+systemctl start docker.service
+nft list table bridge supafleet_admin_bridge >/dev/null
+nft list table inet supafleet_admin_routed >/dev/null
+
+create_network_and_containers() {
+  docker network create --driver bridge --opt com.docker.network.bridge.name=sfadmin0 \
+    --ipv6 --subnet fd43:beef:72::/64 "$network" >/dev/null
+  docker run -d --name sf-h4-ci-db --network "$network" --network-alias db \
+    -e POSTGRES_PASSWORD=ephemeral-test-password supabase/postgres:15.8.1.085 >/dev/null
+  docker run -d --name sf-h4-ci-admin --network "$network" --network-alias admin \
+    -p 127.0.0.1:3000:3000 -v "$root/admin/node_modules:/deps/node_modules:ro" \
+    -e PGPASSWORD=ephemeral-test-password node:20-alpine node -e \
+    'require("net").createServer(s=>s.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")).listen(3000,"::")' >/dev/null
+  docker run -d --name sf-h4-ci-peer --network "$network" node:20-alpine \
+    node -e 'setInterval(()=>{},10000)' >/dev/null
+
+  local ready=0
+  for _ in {1..90}; do
+    if docker exec sf-h4-ci-db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 &&
+       curl --fail --silent --max-time 2 http://127.0.0.1:3000/ >/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 2
+  done
+  (( ready )) || { echo "Database or admin fixture did not become ready." >&2; return 1; }
+}
+
+counter() {
+  nft -j list counter "$1" "$2" "$3" | node -e \
+    'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const c=JSON.parse(s).nftables.find(x=>x.counter); if(!c) process.exit(1); console.log(c.counter.packets)})'
+}
+
+expect_blocked() {
+  local addr=$1 family=$2 before after
+  before=$(counter bridge supafleet_admin_bridge "blocked_$family")
+  docker exec -e TARGET="$addr" sf-h4-ci-peer node -e '
+    const s=require("net").connect({host:process.env.TARGET,port:3000});
+    s.setTimeout(1500,()=>{s.destroy();process.exit(0)});
+    s.on("connect",()=>process.exit(1));
+    s.on("error",e=>{console.error(e.code);process.exit(2)});
+  '
+  after=$(counter bridge supafleet_admin_bridge "blocked_$family")
+  (( after > before )) || { echo "No nftables bridge drop recorded for $family." >&2; return 1; }
+}
+
+check_isolation() {
+  local addr4 addr6 before after
+  docker exec sf-h4-ci-admin node -e '
+    const {Client}=require("/deps/node_modules/pg");
+    const c=new Client({host:"db",user:"postgres",database:"postgres"});
+    c.connect().then(()=>c.query("SELECT 1 AS value")).then(r=>{
+      if(r.rows[0].value!==1) throw Error("Unexpected database response");
+      return c.end();
+    }).catch(e=>{console.error(e.message);process.exit(1)});
+  '
+  addr4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' sf-h4-ci-admin)
+  addr6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' sf-h4-ci-admin)
+  [[ -n "$addr4" && -n "$addr6" ]]
+  before=$(counter bridge supafleet_admin_bridge blocked_ipv4)
+  if docker exec sf-h4-ci-db timeout 3 bash -c 'exec 3<>/dev/tcp/admin/3000'; then
+    echo "Database connected to the administrative port." >&2
+    return 1
+  else
+    [[ $? == 124 ]] || { echo "Database connection failed for a reason other than timeout." >&2; return 1; }
+  fi
+  after=$(counter bridge supafleet_admin_bridge blocked_ipv4)
+  (( after > before )) || { echo "No nftables drop recorded for the database connection." >&2; return 1; }
+  expect_blocked "$addr4" ipv4
+  expect_blocked "$addr6" ipv6
+  [[ $(curl --fail --silent --max-time 2 http://127.0.0.1:3000/) == OK ]]
+}
+
+create_network_and_containers
+check_isolation
+docker network create --ipv6 --subnet fd43:beef:73::/64 "$control_network" >/dev/null
+docker run -d --name sf-h4-ci-control --network "$control_network" --network-alias control \
+  node:20-alpine node -e 'require("net").createServer(s=>s.end("control")).listen(3000,"0.0.0.0")' >/dev/null
+docker run --rm --network "$control_network" node:20-alpine node -e '
+  const s=require("net").connect(3000,"control");
+  s.setTimeout(3000,()=>process.exit(1));
+  s.on("data",d=>process.exit(d.toString()==="control"?0:1));
+  s.on("error",()=>process.exit(1));
+'
+admin_ipv4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' sf-h4-ci-admin)
+admin_ipv6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' sf-h4-ci-admin)
+docker exec -e TARGET="$admin_ipv4" sf-h4-ci-control node -e '
+  const s=require("net").connect({host:process.env.TARGET,port:3000});
+  s.setTimeout(1500,()=>{s.destroy();process.exit(0)});
+  s.on("connect",()=>process.exit(1));
+  s.on("error",()=>process.exit(0));
+'
+gateway4=$(docker network inspect "$control_network" | node -e '
+  let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{
+    const g=JSON.parse(s)[0].IPAM.Config.map(c=>c.Gateway).find(x=>x && x.includes("."));
+    if(!g) process.exit(1); console.log(g);
+  });
+')
+gateway6=$(docker network inspect "$control_network" | node -e '
+  let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{
+    const g=JSON.parse(s)[0].IPAM.Config.map(c=>c.Gateway).find(x=>x && x.includes(":"));
+    if(!g) process.exit(1); console.log(g);
+  });
+')
+nft -f - <<NFT
+table inet supafleet_h4_ci_dnat {
+  chain prerouting {
+    type nat hook prerouting priority -101; policy accept;
+    ip daddr $gateway4 tcp dport 31337 dnat ip to $admin_ipv4:3000
+    ip6 daddr $gateway6 tcp dport 31337 dnat ip6 to [$admin_ipv6]:3000
+  }
+}
+NFT
+for target in "$gateway4" "$gateway6"; do
+  before=$(counter inet supafleet_admin_routed blocked)
+  docker exec -e TARGET="$target" sf-h4-ci-control node -e '
+    const s=require("net").connect({host:process.env.TARGET,port:31337});
+    s.setTimeout(1500,()=>{s.destroy();process.exit(0)});
+    s.on("connect",()=>process.exit(1));
+    s.on("error",e=>{console.error(e.code);process.exit(2)});
+  '
+  after=$(counter inet supafleet_admin_routed blocked)
+  (( after > before )) || { echo "No routed nftables drop recorded for $target." >&2; exit 1; }
+done
+nft delete table inet supafleet_h4_ci_dnat
+
+old_network_id=$(docker network inspect -f '{{.Id}}' "$network")
+docker rm -f sf-h4-ci-admin sf-h4-ci-db sf-h4-ci-peer >/dev/null
+docker network rm "$network" >/dev/null
+create_network_and_containers
+[[ $(docker network inspect -f '{{.Id}}' "$network") != "$old_network_id" ]]
+check_isolation
+
+systemctl restart docker.service
+docker start sf-h4-ci-db sf-h4-ci-admin sf-h4-ci-peer >/dev/null
+for _ in {1..90}; do
+  if docker exec sf-h4-ci-db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 &&
+     curl --fail --silent --max-time 2 http://127.0.0.1:3000/ >/dev/null; then break; fi
+  sleep 2
+done
+check_isolation
+
+systemctl stop docker.service docker.socket
+printf '%s\n' 'invalid nftables policy' > "$policy"
+systemctl reset-failed docker.service
+if systemctl start docker.service; then
+  echo "Docker started despite an invalid firewall policy." >&2
+  exit 1
+fi
+if systemctl is-active --quiet docker.service; then
+  echo "Docker is active after a failed firewall validation." >&2
+  exit 1
+fi
+systemctl stop supafleet-admin-firewall.service
+systemctl reset-failed docker.service supafleet-admin-firewall.service
+systemctl start docker.socket
+if timeout 30 docker info >/dev/null 2>&1; then
+  echo "Socket activation started Docker despite an invalid firewall policy." >&2
+  exit 1
+fi
+if systemctl is-active --quiet docker.service; then
+  echo "Docker is active after a failed dependency during socket activation." >&2
+  exit 1
+fi
+cp "$root/deploy/systemd/admin-isolation.nft" "$policy"
+systemctl reset-failed docker.service supafleet-admin-firewall.service
+docker info >/dev/null
+docker start sf-h4-ci-db sf-h4-ci-admin sf-h4-ci-peer >/dev/null
+for _ in {1..90}; do
+  if docker exec sf-h4-ci-db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 &&
+     curl --fail --silent --max-time 2 http://127.0.0.1:3000/ >/dev/null; then break; fi
+  sleep 2
+done
+check_isolation
+echo "H4 ephemeral network tests passed."

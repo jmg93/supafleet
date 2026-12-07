@@ -10,10 +10,10 @@ A deep dive into how supafleet works internally.
 Internet
     │
     ▼
-supabase-nginx  (port 80/443)
+supafleet-caddy (public 80/443, TLS)
     │
-    ├── default vhost ──────────────────► supabase-admin:3000
-    │                                       (Next.js management UI)
+    ▼
+supabase-nginx (internal, unmatched hosts return 404)
     │
     ├── myapp.domain.com ───────────────► rest-myapp:3000  (PostgREST)
     │   /auth/v1/  ─────────────────────► auth-myapp:9999  (GoTrue)
@@ -33,6 +33,10 @@ supabase-nginx  (port 80/443)
                                            │  ...                 │
                                            └──────────────────────┘
 ```
+
+The separate admin path is tailnet → Tailscale Serve HTTPS → host loopback
+`127.0.0.1:3000` → admin. Tailnet policy, certificates, Docker bridge
+isolation and firewall rules must be verified externally; see [HTTPS](https.md).
 
 ---
 
@@ -152,25 +156,26 @@ When a tenant is created (UI or CLI), the following steps happen in order:
 
 All containers join the `supabase-net` Docker bridge network. This gives them internal DNS resolution using container names (e.g. `db`, `rest-myapp`, `supabase-imgproxy`).
 
-The network is declared as `external: false` (managed by Compose) and named `supafleet_supabase-net` by Docker.
+The tenant network is managed by Compose and named `supabase-net`. Admin and
+the database also share a separate admin network; Caddy and Nginx share the
+edge network. Docker network isolation and host firewall policy remain
+deployment prerequisites.
 
 ---
 
 ## Security hardening
 
-### Login rate limiting
+### Login verification concurrency
 
-The `POST /api/auth/login` endpoint is protected by an in-memory sliding-window rate limiter (`admin/src/lib/rate-limit.ts`):
+`POST /api/auth/login` permits at most two concurrent password verifications per Node process. Additional requests receive HTTP 503 without starting bcrypt or waiting in a queue. Capacity is released when verification finishes or fails, and the in-memory count resets on process restart.
 
-- **Threshold:** 5 failed attempts within any rolling 15-minute window, tracked per source IP
-- **Response:** HTTP 429 with a `Retry-After` header indicating seconds until the oldest blocking attempt expires
-- **Pre-flight check:** blocked IPs are rejected before bcrypt runs, preventing CPU exhaustion from repeated attempts
-- **Auto-clear:** the counter resets on successful login so legitimate users who previously mistyped their password aren't penalised
-- **Storage:** module-level `Map` — no Redis required; resets on process restart
+This protects resources but does **not** limit password attempts over time or by IP. Until a trusted client identity and rate limit are configured, restrict access to the admin UI to trusted clients.
 
 ### HTTP security headers
 
-Every response from nginx carries a standard set of security headers. They are defined in `nginx/nginx.conf` (admin vhost) and injected into every generated tenant config by `admin/src/lib/nginx.ts`.
+Tenant security headers are injected into generated Nginx configs by
+`admin/src/lib/nginx.ts`. Admin response headers are configured in
+`admin/next.config.mjs`, as Nginx no longer proxies the admin UI.
 
 | Header | Value | Purpose |
 |---|---|---|

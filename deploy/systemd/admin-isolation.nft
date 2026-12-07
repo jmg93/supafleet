@@ -1,0 +1,27 @@
+add table bridge supafleet_admin_bridge
+delete table bridge supafleet_admin_bridge
+add table inet supafleet_admin_routed
+delete table inet supafleet_admin_routed
+
+table bridge supafleet_admin_bridge {
+    counter blocked_ipv4 {}
+    counter blocked_ipv6 {}
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        meta obrname "sfadmin0" ether type ip tcp dport 3000 ct state { established, related } ct direction reply return
+        meta obrname "sfadmin0" ether type ip tcp dport 3000 counter name blocked_ipv4 drop
+        meta obrname "sfadmin0" ether type ip6 tcp dport 3000 ct state { established, related } ct direction reply return
+        meta obrname "sfadmin0" ether type ip6 tcp dport 3000 counter name blocked_ipv6 drop
+    }
+}
+
+table inet supafleet_admin_routed {
+    counter blocked {}
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        oifname "sfadmin0" tcp dport 3000 ct state { established, related } ct direction reply return
+        oifname "sfadmin0" tcp dport 3000 counter name blocked drop
+    }
+}

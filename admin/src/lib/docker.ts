@@ -1,6 +1,7 @@
 import Docker from 'dockerode'
 import fs from 'fs'
 import path from 'path'
+import { finished } from 'stream/promises'
 
 export const docker = new Docker({ socketPath: '/var/run/docker.sock' })
 
@@ -67,13 +68,14 @@ async function pullImage(image: string, force = false) {
   })
 }
 
-async function startContainer(opts: Docker.ContainerCreateOptions): Promise<Docker.Container> {
+async function startContainer(opts: Docker.ContainerCreateOptions, onCreated?: (id: string) => void): Promise<Docker.Container> {
   const c = await docker.createContainer(opts)
+  onCreated?.(c.id)
   await c.start()
   return c
 }
 
-export async function startTenantContainers(cfg: TenantContainerConfig): Promise<void> {
+export async function startTenantContainers(cfg: TenantContainerConfig, onCreated?: (id: string) => void): Promise<void> {
   const { tenantName: n, dbName, jwtSecret, anonKey, serviceRoleKey, s3Key, s3Secret, siteUrl, hostStoragePath } = cfg
   const s = smtp()
   const imgs = resolveImages()
@@ -121,7 +123,7 @@ export async function startTenantContainers(cfg: TenantContainerConfig): Promise
       RestartPolicy: { Name: 'unless-stopped' },
     },
     NetworkingConfig: { EndpointsConfig: { [NETWORK]: {} } },
-  })
+  }, onCreated)
 
   // ── REST ──────────────────────────────────────────────────────────────────
   await startContainer({
@@ -141,7 +143,7 @@ export async function startTenantContainers(cfg: TenantContainerConfig): Promise
       RestartPolicy: { Name: 'unless-stopped' },
     },
     NetworkingConfig: { EndpointsConfig: { [NETWORK]: {} } },
-  })
+  }, onCreated)
 
   // ── Storage ───────────────────────────────────────────────────────────────
   await startContainer({
@@ -171,18 +173,29 @@ export async function startTenantContainers(cfg: TenantContainerConfig): Promise
       Binds: [`${hostStoragePath}:/var/lib/storage:z`],
     },
     NetworkingConfig: { EndpointsConfig: { [NETWORK]: {} } },
-  })
+  }, onCreated)
+}
+
+export async function stopContainers(ids: string[]): Promise<void> {
+  for (const id of ids) {
+    const c = docker.getContainer(id)
+    try {
+      await c.stop({ t: 5 })
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode
+      if (status === 404) continue
+      if (status !== 304) throw error
+    }
+    try {
+      await c.remove({ force: true })
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode !== 404) throw error
+    }
+  }
 }
 
 export async function stopTenantContainers(tenantName: string): Promise<void> {
-  for (const prefix of ['rest', 'auth', 'storage']) {
-    const name = `${prefix}-${tenantName}`
-    try {
-      const c = docker.getContainer(name)
-      await c.stop({ t: 5 }).catch(() => {})
-      await c.remove({ force: true })
-    } catch { /* already gone */ }
-  }
+  await stopContainers(['rest', 'auth', 'storage'].map((prefix) => `${prefix}-${tenantName}`))
 }
 
 /**
@@ -269,5 +282,9 @@ export async function reloadNginx(): Promise<void> {
     AttachStdout: true,
     AttachStderr: true,
   })
-  await exec.start({})
+  const stream = await exec.start({})
+  stream.resume()
+  await finished(stream, { writable: false })
+  const result = await exec.inspect()
+  if (result.ExitCode !== 0) throw new Error('Nginx reload failed.')
 }

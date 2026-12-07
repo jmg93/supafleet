@@ -82,7 +82,7 @@ export default async function TenantPage({ params }: Props) {
           <div className="border-t border-gray-800 pt-5">
             <h3 className="text-xs font-semibold text-gray-400 mb-4 uppercase tracking-wide">Actions</h3>
             <ContainerActions
-              tenantName={cfg.name}
+              tenantName={name}
               hasUnhealthy={containers.some(c => c.status !== 'running')}
             />
           </div>
@@ -95,34 +95,6 @@ export default async function TenantPage({ params }: Props) {
           <KeyRow label="Auth"    value={`${cfg.siteUrl}/auth/v1/`}    mono={false} />
           <KeyRow label="Storage" value={`${cfg.siteUrl}/storage/v1/`} mono={false} />
           <KeyRow label="GraphQL" value={`${cfg.siteUrl}/graphql/v1`}  mono={false} />
-        </section>
-
-        {/* Credentials */}
-        <section className="bg-gray-900 border border-gray-800 rounded-xl p-6 mb-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-gray-300">Credentials</h2>
-            <p className="text-xs text-gray-500">Keep the service role key secret</p>
-          </div>
-          <KeyRow label="Anon key (public)"         value={cfg.anonKey} />
-          <KeyRow label="Service role key (secret)" value={cfg.serviceRoleKey} />
-          <KeyRow label="JWT secret"                value={cfg.jwtSecret} />
-          <KeyRow label="Database name"             value={cfg.dbName} />
-          <KeyRow label="S3 access key"             value={cfg.s3Key} />
-          <KeyRow label="S3 secret"                 value={cfg.s3Secret} />
-        </section>
-
-        {/* Client snippet */}
-        <section className="bg-gray-900 border border-gray-800 rounded-xl p-6 mb-6">
-          <h2 className="text-sm font-semibold text-gray-300 mb-4">Quick start</h2>
-          <pre className="bg-gray-950 border border-gray-800 rounded-lg p-4 text-xs text-gray-300 overflow-x-auto whitespace-pre-wrap break-all">
-{`import { createClient } from '@supabase/supabase-js'
-
-const supabase = createClient(
-  '${cfg.siteUrl}',
-  '${cfg.anonKey}'
-)`}
-          </pre>
-          <CopyButton text={`import { createClient } from '@supabase/supabase-js'\n\nconst supabase = createClient(\n  '${cfg.siteUrl}',\n  '${cfg.anonKey}'\n)`} />
         </section>
 
         {/* Meta */}

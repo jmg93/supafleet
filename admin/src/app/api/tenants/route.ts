@@ -1,27 +1,42 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
-import { listTenants, createTenant } from '@/lib/tenant'
+import { listTenants, createTenant, publicTenant, publicContainers, validateTenantName, TenantInputError, TenantOperationError } from '@/lib/tenant'
+import { hasValidOrigin } from '@/lib/csrf'
 
 export async function GET() {
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const tenants = await listTenants()
-  return NextResponse.json(tenants)
+  return NextResponse.json(tenants.map(({ name, dbName, siteUrl, createdAt, containers }) => (
+    { name, dbName, siteUrl, createdAt, containers: publicContainers(containers) }
+  )))
 }
 
 export async function POST(req: NextRequest) {
+  if (!hasValidOrigin(req)) {
+    return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 })
+  }
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
-  const { name, siteUrl } = await req.json()
-  if (!name) return NextResponse.json({ error: 'name is required' }, { status: 400 })
-
-  const domain    = process.env.DOMAIN ?? 'localhost'
-  const resolvedUrl = siteUrl || `http://${name}.${domain}`
-
+  let body: unknown
   try {
+    body = await req.json()
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 })
+  }
+  try {
+    const { name, siteUrl } = body as { name?: unknown; siteUrl?: unknown }
+    validateTenantName(name)
+    const domain = process.env.DOMAIN ?? 'localhost'
+    const resolvedUrl = siteUrl === undefined || siteUrl === '' ? `${domain === 'localhost' ? 'http' : 'https'}://${name}.${domain}` : siteUrl
+    if (typeof resolvedUrl !== 'string') throw new TenantInputError('Invalid tenant site URL.')
     const config = await createTenant(name, resolvedUrl)
-    return NextResponse.json(config, { status: 201 })
+    return NextResponse.json(publicTenant(config), { status: 201 })
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Provisioning failed'
-    return NextResponse.json({ error: message }, { status: 400 })
+    if (err instanceof TenantInputError) return NextResponse.json({ error: err.message }, { status: 400 })
+    if (err instanceof TenantOperationError) return NextResponse.json({ error: err.message }, { status: 500 })
+    return NextResponse.json({ error: 'Provisioning failed.' }, { status: 500 })
   }
 }

@@ -1,9 +1,21 @@
-import { hashPassword, verifyPassword, sessionCookieOptions } from '../../src/lib/auth'
+import jwt from 'jsonwebtoken'
+import { cookies } from 'next/headers'
+import {
+  createSessionToken,
+  getSession,
+  hashPassword,
+  sessionCookieOptions,
+  verifyPassword,
+  verifySessionToken,
+} from '../../src/lib/auth'
+
+const mockSessionSecret = 'test-session-secret-32-chars-long!!'
+const mockGetSessionSecret = jest.fn(() => mockSessionSecret)
 
 // Mock the Next.js server modules and state — not available in the test runner
 jest.mock('next/headers')
 jest.mock('../../src/lib/state', () => ({
-  getSessionSecret: () => 'test-session-secret-32-chars-long!!',
+  getSessionSecret: () => mockGetSessionSecret(),
   readState:        jest.fn(),
   isSetupComplete:  jest.fn(() => false),
 }))
@@ -63,7 +75,70 @@ describe('sessionCookieOptions', () => {
     expect(opts.path).toBe('/')
   })
 
+  it('sets Secure only in production', () => {
+    expect(opts.secure).toBe(false)
+    const previousEnv = process.env
+    try {
+      Reflect.set(process, 'env', { ...previousEnv, NODE_ENV: 'production' })
+      expect(sessionCookieOptions(TOKEN).secure).toBe(true)
+    } finally {
+      Reflect.set(process, 'env', previousEnv)
+    }
+  })
+
   it('expires in exactly 12 hours', () => {
     expect(opts.maxAge).toBe(60 * 60 * 12)
+  })
+})
+
+describe('session validation', () => {
+  const cookieStore = { get: jest.fn() }
+
+  beforeEach(() => {
+    cookieStore.get.mockReset()
+    ;(cookies as jest.Mock).mockResolvedValue(cookieStore)
+  })
+
+  it('rejects a missing session cookie', async () => {
+    cookieStore.get.mockReturnValue(undefined)
+    await expect(getSession()).resolves.toBe(false)
+  })
+
+  it('rejects an invalid session cookie', async () => {
+    cookieStore.get.mockReturnValue({ value: 'not-a-valid-token' })
+    await expect(getSession()).resolves.toBe(false)
+  })
+
+  it('rejects an expired session cookie', async () => {
+    const expiredToken = jwt.sign({ admin: true }, mockSessionSecret, { expiresIn: -1 })
+    cookieStore.get.mockReturnValue({ value: expiredToken })
+    await expect(getSession()).resolves.toBe(false)
+  })
+
+  it('accepts a signed, unexpired admin session cookie', async () => {
+    cookieStore.get.mockReturnValue({ value: createSessionToken() })
+    await expect(getSession()).resolves.toBe(true)
+  })
+
+  it('rejects a signed token without the admin claim', () => {
+    const token = jwt.sign({ user: true }, mockSessionSecret, { expiresIn: '12h' })
+    expect(verifySessionToken(token)).toBe(false)
+  })
+
+  it('rejects a token signed with an algorithm other than HS256', () => {
+    const token = jwt.sign(
+      { admin: true },
+      mockSessionSecret,
+      { expiresIn: '12h', algorithm: 'HS384' },
+    )
+    expect(verifySessionToken(token)).toBe(false)
+  })
+
+  it('rejects sessions when the persisted secret is unavailable', () => {
+    mockGetSessionSecret.mockImplementation(() => {
+      throw new Error('Missing persisted session secret.')
+    })
+    expect(verifySessionToken('any-token')).toBe(false)
+    mockGetSessionSecret.mockReturnValue(mockSessionSecret)
   })
 })

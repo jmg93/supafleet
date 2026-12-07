@@ -30,7 +30,7 @@ supafleet/
 │   │       ├── docker.ts     # Docker API client (dockerode)
 │   │       ├── jwt-gen.ts    # JWT generation for tenant keys
 │   │       ├── nginx.ts      # nginx config file writing
-│   │       ├── rate-limit.ts # In-memory sliding-window rate limiter
+│   │       ├── rate-limit.ts # In-memory sliding-window helper (not used by login)
 │   │       ├── state.ts      # Admin UI state file (.multidb/state.json)
 │   │       └── tenant.ts     # Tenant lifecycle orchestration
 │   ├── Dockerfile
@@ -91,7 +91,7 @@ make backup         # dump DB + storage to ./backups/
 git clone https://github.com/arunrajiah/supafleet.git
 cd supafleet
 cp .env.example .env
-# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET, DOMAIN=localhost
+# Configure the external prerequisites described in docs/https.md.
 ```
 
 ### 2. Start shared infrastructure
@@ -101,7 +101,8 @@ make up
 # or: docker compose up -d
 ```
 
-Visit `http://localhost` → complete the setup wizard.
+Production Compose uses a Secure session cookie. Access its panel using the
+private HTTPS URL reported by Tailscale Serve, not host HTTP.
 
 ### 3. Install admin UI dependencies
 
@@ -129,7 +130,9 @@ CONTAINER_NAME=supabase-admin \
 npm run dev
 ```
 
-Open `http://localhost:3000`. Hot reload is enabled — changes to `src/` take effect immediately.
+For local development only, open `http://localhost:3000`; Next.js development
+mode does not mark its session cookie Secure. Never expose this dev server.
+Hot reload is enabled — changes to `src/` take effect immediately.
 
 > **Note:** `CONTAINER_NAME=supabase-admin` is needed so the dev server can find the correct Docker container when resolving host paths for volume mounts.
 
@@ -215,7 +218,7 @@ Response `200`:
 { "ok": true, "action": "restart" }
 ```
 
-Rate limit: the login endpoint (`POST /api/auth/login`) enforces a sliding-window rate limit of **5 failed attempts per 15 minutes per IP**. Blocked requests receive HTTP 429 with a `Retry-After` header.
+Login permits two concurrent password verifications per Node process. Further requests receive HTTP 503 until capacity is available. The in-memory limit resets on restart and does not limit password attempts over time or by IP.
 
 ---
 
