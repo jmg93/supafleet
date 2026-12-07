@@ -1,7 +1,8 @@
 import fs from 'fs'
 import path from 'path'
+import { checkDirectory, checkFile, tenantPath, validateTenantName } from './tenant-path'
 
-const CONF_DIR = path.join(process.env.PROJECT_DIR ?? '/project', 'nginx', 'conf.d')
+const CONF_DIR = path.resolve(process.env.PROJECT_DIR ?? '/project', 'nginx', 'conf.d')
 
 /**
  * Security headers shared by every tenant virtual host.
@@ -22,6 +23,11 @@ const SECURITY_HEADERS = `
     add_header Content-Security-Policy  "default-src 'none';"             always;`
 
 export function writeTenantNginxConf(tenantName: string, domain: string): void {
+  validateTenantName(tenantName)
+  if (domain.length > 253 || !domain.split('.').every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))) {
+    throw new Error('Invalid tenant domain.')
+  }
+  const file = tenantPath(CONF_DIR, tenantName, '.conf')
   const conf = `server {
     listen 80;
     server_name ${tenantName}.${domain};
@@ -79,11 +85,11 @@ ${SECURITY_HEADERS}
     }
 }
 `
-  fs.mkdirSync(CONF_DIR, { recursive: true })
-  fs.writeFileSync(path.join(CONF_DIR, `${tenantName}.conf`), conf)
+  checkDirectory(CONF_DIR, true)
+  fs.writeFileSync(file, conf, { flag: 'wx' })
 }
 
 export function removeTenantNginxConf(tenantName: string): void {
-  const p = path.join(CONF_DIR, `${tenantName}.conf`)
-  if (fs.existsSync(p)) fs.unlinkSync(p)
+  const file = tenantPath(CONF_DIR, tenantName, '.conf')
+  if (checkDirectory(CONF_DIR) && checkFile(file)) fs.unlinkSync(file)
 }

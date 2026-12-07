@@ -45,6 +45,7 @@ jobs:
           const { spawn } = require('node:child_process')
           const { randomBytes } = require('node:crypto')
           const fs = require('node:fs')
+          const http = require('node:http')
           const net = require('node:net')
           const os = require('node:os')
           const path = require('node:path')
@@ -86,11 +87,29 @@ jobs:
               stopped = new Promise((resolve) => {
                 server.once('close', resolve)
               })
-              const request = (route, options = {}) => fetch(`${base}${route}`, {
-                ...options,
-                headers: { host: 'admin.example.test:8443', 'x-forwarded-proto': 'https', ...options.headers },
-                redirect: 'manual',
-                signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(5000)]),
+              const request = (route, options = {}) => new Promise((resolve, reject) => {
+                const req = http.request(`${base}${route}`, {
+                  method: options.method ?? 'GET',
+                  headers: { host: 'admin.example.test:8443', ...options.headers },
+                  signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(5000)]),
+                }, (res) => {
+                  const chunks = []
+                  res.on('data', (chunk) => chunks.push(chunk))
+                  res.on('error', reject)
+                  res.on('end', () => {
+                    const headers = new Headers()
+                    for (let i = 0; i < res.rawHeaders.length; i += 2) {
+                      headers.append(res.rawHeaders[i], res.rawHeaders[i + 1])
+                    }
+                    resolve({
+                      status: res.statusCode,
+                      headers,
+                      text: async () => Buffer.concat(chunks).toString('utf8'),
+                    })
+                  })
+                })
+                req.on('error', reject)
+                req.end(options.body)
               })
 
               const deadline = Date.now() + 30000
@@ -133,6 +152,14 @@ jobs:
                 body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
               })
               assert.equal(insecureSetup.status, 403, 'HTTP Origin must be rejected')
+              for (const origin of [undefined, 'https://attacker.example', 'ftp://admin.example.test:8443']) {
+                const rejected = await request('/api/setup', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json', ...(origin ? { origin } : {}) },
+                  body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+                })
+                assert.equal(rejected.status, 403, 'Missing or invalid Origin must be rejected')
+              }
               const setup = await request('/api/setup', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json', origin: adminOrigin },

@@ -89,7 +89,7 @@ create_network_and_containers() {
   docker run -d --name sf-h4-ci-db --network "$network" --network-alias db \
     -e POSTGRES_PASSWORD=ephemeral-test-password supabase/postgres:15.8.1.085 >/dev/null
   docker run -d --name sf-h4-ci-admin --network "$network" --network-alias admin \
-    -p 127.0.0.1:3000:3000 -v "$root/admin/node_modules:/deps:ro" \
+    -p 127.0.0.1:3000:3000 -v "$root/admin/node_modules:/deps/node_modules:ro" \
     -e PGPASSWORD=ephemeral-test-password node:20-alpine node -e \
     'require("net").createServer(s=>s.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")).listen(3000,"::")' >/dev/null
   docker run -d --name sf-h4-ci-peer --network "$network" node:20-alpine \
@@ -128,7 +128,7 @@ expect_blocked() {
 check_isolation() {
   local addr4 addr6 before after
   docker exec sf-h4-ci-admin node -e '
-    const {Client}=require("/deps/pg");
+    const {Client}=require("/deps/node_modules/pg");
     const c=new Client({host:"db",user:"postgres",database:"postgres"});
     c.connect().then(()=>c.query("SELECT 1 AS value")).then(r=>{
       if(r.rows[0].value!==1) throw Error("Unexpected database response");

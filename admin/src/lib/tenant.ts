@@ -9,17 +9,15 @@ import {
   pullLatestImages, ContainerStatus,
 } from './docker'
 import { writeTenantNginxConf, removeTenantNginxConf } from './nginx'
+import { TenantInputError, validateTenantName, tenantPath, checkDirectory, checkFile } from './tenant-path'
+
+export { TenantInputError, validateTenantName } from './tenant-path'
 
 const PROJECT_DIR = path.resolve(process.env.PROJECT_DIR ?? '/project')
 const TENANTS_DIR = path.join(PROJECT_DIR, 'tenants')
 const STORAGE_DIR = path.join(PROJECT_DIR, 'volumes', 'storage')
 const NGINX_DIR = path.join(PROJECT_DIR, 'nginx', 'conf.d')
 const activeTenants = new Set<string>()
-const reservedNames = new Set([
-  'admin', 'api', 'www', 'localhost', 'con', 'prn', 'aux', 'nul',
-  ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`),
-  ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
-])
 
 export interface TenantConfig {
   name: string
@@ -41,8 +39,6 @@ export interface TenantSummary {
   containers: ContainerStatus[]
 }
 
-export class TenantInputError extends Error {}
-
 function diagnostic(error: unknown): string {
   if (!error || typeof error !== 'object') return 'unknown error'
   const value = error as { name?: unknown; code?: unknown; statusCode?: unknown }
@@ -56,12 +52,6 @@ export class TenantOperationError extends Error {
   constructor(operation: string, stage: string, readonly rollbackErrors: { stage: string; cause: unknown }[], cause: unknown) {
     super(`${operation} failed at ${stage} (${diagnostic(cause)}).${rollbackErrors.length ? ` Rollback incomplete: ${rollbackErrors.map((error) => `${error.stage} (${diagnostic(error.cause)})`).join(', ')}.` : ''}`, { cause })
     this.name = 'TenantOperationError'
-  }
-}
-
-export function validateTenantName(name: unknown): asserts name is string {
-  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{1,28}[a-z0-9]$/.test(name) || reservedNames.has(name)) {
-    throw new TenantInputError('Invalid or reserved tenant name.')
   }
 }
 
@@ -92,44 +82,7 @@ export function tenantDbName(name: string): string {
 }
 
 function tenantDir(name: string): string {
-  validateTenantName(name)
-  const result = path.resolve(TENANTS_DIR, name)
-  const relative = path.relative(TENANTS_DIR, result)
-  if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
-    throw new TenantInputError('Invalid tenant path.')
-  }
-  return result
-}
-
-function checkDirectory(dir: string, create = false): boolean {
-  const absolute = path.resolve(dir)
-  const root = path.parse(absolute).root
-  let current = root
-  for (const part of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
-    current = path.join(current, part)
-    let stat: fs.Stats
-    try {
-      stat = fs.lstatSync(current)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      if (!create) return false
-      fs.mkdirSync(current)
-      stat = fs.lstatSync(current)
-    }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Unsafe tenant directory.')
-  }
-  return true
-}
-
-function checkFile(file: string): boolean {
-  try {
-    const stat = fs.lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Unsafe tenant file.')
-    return true
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
-    throw error
-  }
+  return tenantPath(TENANTS_DIR, name)
 }
 
 export function readTenantConfig(name: string): TenantConfig | null {
@@ -189,8 +142,8 @@ export async function createTenant(name: string, siteUrl: string): Promise<Tenan
   const safeUrl = validateSiteUrl(name, siteUrl)
   return withTenantLock(name, async () => {
     const dir = tenantDir(name)
-    const storage = path.join(STORAGE_DIR, name)
-    const nginxFile = path.join(NGINX_DIR, `${name}.conf`)
+    const storage = tenantPath(STORAGE_DIR, name)
+    const nginxFile = tenantPath(NGINX_DIR, name, '.conf')
     const dbName = tenantDbName(name)
     const jwtSecret = generateSecret(40)
     const config: TenantConfig = {
@@ -232,8 +185,8 @@ export async function createTenant(name: string, siteUrl: string): Promise<Tenan
       const hostStoragePath = await resolveHostPath(`/project/volumes/storage/${name}`)
       await startTenantContainers({ tenantName: name, ...config, hostStoragePath }, (id) => createdContainers.push(id))
       stage = 'nginx configuration'
-      nginxWritten = true
       writeTenantNginxConf(name, process.env.DOMAIN ?? 'localhost')
+      nginxWritten = true
       await reloadNginx()
       return config
     } catch (error) {
@@ -244,6 +197,7 @@ export async function createTenant(name: string, siteUrl: string): Promise<Tenan
       }
       if (databaseUncertain) rollback.push({ stage: 'database creation outcome unknown', cause: error })
       if (stage === 'container startup') rollback.push({ stage: 'container creation outcome unknown', cause: error })
+      if (stage === 'nginx configuration' && !nginxWritten) rollback.push({ stage: 'nginx configuration outcome unknown', cause: error })
       if (!rollback.length && nginxWritten) {
         try {
           checkDirectory(NGINX_DIR)
@@ -295,8 +249,8 @@ export async function deleteTenant(name: string, dropDb: boolean): Promise<void>
     const cfg = readTenantConfig(name)
     if (!cfg) throw new TenantInputError('Tenant not found.')
     const dir = tenantDir(name)
-    const storage = path.join(STORAGE_DIR, name)
-    const nginxFile = path.join(NGINX_DIR, `${name}.conf`)
+    const storage = tenantPath(STORAGE_DIR, name)
+    const nginxFile = tenantPath(NGINX_DIR, name, '.conf')
     let stage = 'path validation'
     try {
       checkDirectory(dir)

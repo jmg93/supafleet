@@ -82,7 +82,7 @@ export default async function TenantPage({ params }: Props) {
           <div className="border-t border-gray-800 pt-5">
             <h3 className="text-xs font-semibold text-gray-400 mb-4 uppercase tracking-wide">Actions</h3>
             <ContainerActions
-              tenantName={cfg.name}
+              tenantName={name}
               hasUnhealthy={containers.some(c => c.status !== 'running')}
             />
           </div>

@@ -76,6 +76,7 @@ describe('POST /api/setup', () => {
   it.each([
     ['missing', ''],
     ['incorrect', 'https://attacker.example'],
+    ['invalid protocol', 'ftp://admin.example.test'],
   ])('rejects a %s Origin', async (_label, origin) => {
     const response = await POST(makeReq(origin))
     expect(response.status).toBe(403)

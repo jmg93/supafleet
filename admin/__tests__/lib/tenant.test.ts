@@ -240,13 +240,13 @@ describe('tenantDbName', () => {
       expect(fs.existsSync(path.join(project, 'tenants', 'myapp', 'config.json'))).toBe(true)
     })
 
-    it('removes created containers before rolling back a later nginx failure', async () => {
+    it('removes created containers but preserves data when nginx write outcome is unknown', async () => {
       nginx.writeTenantNginxConf.mockImplementation(() => { throw new Error('nginx write failed') })
-      await expect(tenant.createTenant('myapp', 'https://myapp.example.test')).rejects.toThrow(/nginx configuration/)
+      await expect(tenant.createTenant('myapp', 'https://myapp.example.test')).rejects.toThrow(/nginx configuration outcome unknown/)
       expect(docker.stopContainers).toHaveBeenCalledWith(['created-container'])
-      expect(db.dropTenantDatabase).toHaveBeenCalledWith('tenant_myapp')
-      expect(fs.existsSync(path.join(project, 'tenants', 'myapp'))).toBe(false)
-      expect(fs.existsSync(path.join(project, 'volumes', 'storage', 'myapp'))).toBe(false)
+      expect(db.dropTenantDatabase).not.toHaveBeenCalled()
+      expect(fs.existsSync(path.join(project, 'tenants', 'myapp'))).toBe(true)
+      expect(fs.existsSync(path.join(project, 'volumes', 'storage', 'myapp'))).toBe(true)
     })
 
     it('does not delete data if Docker fails during deletion', async () => {
