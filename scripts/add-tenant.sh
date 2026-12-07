@@ -3,7 +3,7 @@
 #
 # Usage: ./scripts/add-tenant.sh <tenant-name> [site-url]
 #   tenant-name : lowercase, letters/digits/hyphens, 3-30 chars
-#   site-url    : optional override (default: http://<name>.<DOMAIN>)
+#   site-url    : optional override (default: https://<name>.<DOMAIN>)
 #
 # Creates:
 #   tenants/<name>/docker-compose.yml  — PostgREST + Auth + Storage stack
@@ -45,7 +45,7 @@ fi
 
 TENANT_DB="tenant_${TENANT_NAME//-/_}"
 TENANT_DIR="$PROJECT_DIR/tenants/$TENANT_NAME"
-SITE_URL="${2:-http://${TENANT_NAME}.${DOMAIN:-localhost}}"
+SITE_URL="${2:-https://${TENANT_NAME}.${DOMAIN:-localhost}}"
 
 if [[ -d "$TENANT_DIR" ]]; then
   echo "Error: tenant '$TENANT_NAME' already exists at $TENANT_DIR"
@@ -228,40 +228,49 @@ server {
     location /rest/v1/ {
         set \$up_rest http://rest-${TENANT_NAME}:3000;
         proxy_pass \$up_rest/;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Real-IP         \$remote_addr;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Host              \$http_host;
+        proxy_set_header X-Real-IP         \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  \$external_port;
     }
 
     # ── GraphQL ──────────────────────────────────────────
     location /graphql/v1 {
         set \$up_rest http://rest-${TENANT_NAME}:3000;
         proxy_pass \$up_rest/rpc/graphql;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Real-IP         \$remote_addr;
+        proxy_set_header Host              \$http_host;
+        proxy_set_header X-Real-IP         \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  \$http_host;
         proxy_set_header Content-Profile   graphql_public;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  \$external_port;
     }
 
     # ── Auth ─────────────────────────────────────────────
     location /auth/v1/ {
         set \$up_auth http://auth-${TENANT_NAME}:9999;
         proxy_pass \$up_auth/;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Real-IP         \$remote_addr;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Host              \$http_host;
+        proxy_set_header X-Real-IP         \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  \$external_port;
     }
 
     # ── Storage ──────────────────────────────────────────
     location /storage/v1/ {
         set \$up_storage http://storage-${TENANT_NAME}:5000;
         proxy_pass \$up_storage/;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Real-IP         \$remote_addr;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Host              \$http_host;
+        proxy_set_header X-Real-IP         \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  \$external_port;
         client_max_body_size 50m;
     }
 

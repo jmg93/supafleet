@@ -1,0 +1,25 @@
+*.infra.baraderodevlabs.ar {
+    tls {
+        dns vercel {file./run/secrets/vercel_api_token}
+    }
+
+    route {
+        request_header -Forwarded
+        request_header -X-Real-IP
+        request_header -X-Client-IP
+        request_header -True-Client-IP
+        request_header -CF-Connecting-IP
+        request_header -Fastly-Client-IP
+        request_header -X-Cluster-Client-IP
+        request_header -X-ProxyUser-IP
+        request_header -X-Envoy-External-Address
+        request_header -X-Original-*
+        request_header -X-Forwarded-*
+        reverse_proxy nginx:80 {
+            header_up Host {http.request.hostport}
+            header_up X-Forwarded-Host {http.request.hostport}
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+}

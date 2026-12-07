@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server'
+import { configuredAdminOrigin } from './admin-origin'
 
 export function hasValidOrigin(req: NextRequest): boolean {
   const origin = req.headers.get('origin')
@@ -10,6 +11,7 @@ export function hasValidOrigin(req: NextRequest): boolean {
     if (
       parsedOrigin.origin !== origin ||
       (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
+      (process.env.NODE_ENV === 'production' && origin !== configuredAdminOrigin()) ||
       parsedOrigin.host.toLowerCase() !== host.trim().toLowerCase()
     ) {
       return false

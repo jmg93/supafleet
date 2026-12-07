@@ -2,7 +2,7 @@ name: supafleet
 
 # Shared infrastructure — one per server.
 # Per-tenant services are provisioned by: scripts/add-tenant.sh <name>
-# Or use the web UI at http://your-server-ip after first boot.
+# The admin UI requires private HTTPS through Tailscale Serve.
 
 x-restart: &restart
   restart: unless-stopped
@@ -45,6 +45,7 @@ services:
       ]
     networks:
       - supabase-net
+      - admin-net
 
   imgproxy:
     container_name: supabase-imgproxy
@@ -68,11 +69,11 @@ services:
 
   admin:
     container_name: supabase-admin
-    # Pre-built image from GHCR — no local build required.
-    # For local development, comment out `image:` and uncomment `build:`.
-    image: ghcr.io/arunrajiah/supafleet/admin:latest
-    # build: ./admin
+    image: supafleet-admin:local
+    build: ./admin
     <<: *restart
+    ports:
+      - "127.0.0.1:3000:3000"
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
       interval: 10s
@@ -89,6 +90,7 @@ services:
       POSTGRES_PORT:             ${POSTGRES_PORT:-5432}
       POSTGRES_PASSWORD:         ${POSTGRES_PASSWORD}
       DOMAIN:                    ${DOMAIN}
+      ADMIN_ORIGIN:              ${ADMIN_ORIGIN:?Set ADMIN_ORIGIN to the private Tailscale Serve HTTPS origin}
       JWT_EXPIRY:                ${JWT_EXPIRY:-3600}
       SMTP_HOST:                 ${SMTP_HOST:-}
       SMTP_PORT:                 ${SMTP_PORT:-587}
@@ -101,30 +103,59 @@ services:
       db:
         condition: service_healthy
     networks:
-      - supabase-net
+      - admin-net
+
+  caddy:
+    container_name: supafleet-caddy
+    image: supafleet-caddy:2.11.9-vercel
+    build: ./caddy
+    <<: *restart
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    secrets:
+      - vercel_api_token
+    networks:
+      edge-net:
+        ipv4_address: 172.30.177.2
 
   nginx:
     container_name: supabase-nginx
     image: nginx:alpine
     <<: *restart
-    ports:
-      - "80:80"
-      - "443:443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
     depends_on:
       db:
         condition: service_healthy
-      admin:
-        condition: service_healthy
     networks:
       - supabase-net
+      - edge-net
 
 networks:
   supabase-net:
     name: supabase-net
     driver: bridge
+  admin-net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: sfadmin0
+  edge-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.177.0/24
+
+secrets:
+  vercel_api_token:
+    file: ${VERCEL_TOKEN_FILE:?Set VERCEL_TOKEN_FILE to the protected token file}
 
 volumes:
   db-config:
+  caddy-data:
+  caddy-config:

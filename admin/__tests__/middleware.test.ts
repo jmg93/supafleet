@@ -59,4 +59,34 @@ describe('middleware session checks', () => {
     const response = await middleware(request('/setup'))
     expect(response.status).toBe(503)
   })
+
+  it('uses the configured HTTPS origin even when proxy headers are forged', async () => {
+    mockFetch.mockResolvedValue(sessionResponse(401, 'unauthenticated'))
+    const req = new NextRequest('http://internal:3000/dashboard', {
+      headers: {
+        host: 'admin.example.test:8443',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'http',
+      },
+    })
+    const previousEnv = process.env
+    try {
+      Reflect.set(process, 'env', { ...previousEnv, NODE_ENV: 'production', ADMIN_ORIGIN: 'https://admin.example.test:8443' })
+      const response = await middleware(req)
+      expect(response.headers.get('location')).toBe('https://admin.example.test:8443/login')
+    } finally {
+      Reflect.set(process, 'env', previousEnv)
+    }
+  })
+
+  it('fails closed when the production admin origin is absent', async () => {
+    mockFetch.mockResolvedValue(sessionResponse(401, 'unauthenticated'))
+    const previousEnv = process.env
+    try {
+      Reflect.set(process, 'env', { ...previousEnv, NODE_ENV: 'production', ADMIN_ORIGIN: '' })
+      expect((await middleware(request('/dashboard'))).status).toBe(503)
+    } finally {
+      Reflect.set(process, 'env', previousEnv)
+    }
+  })
 })

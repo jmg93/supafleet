@@ -12,7 +12,8 @@ This guide walks you through installing supafleet on any Linux server — a VPS,
 | Docker Engine | 24+ | Installed below |
 | Docker Compose | v2 | Bundled with Docker Engine 24+ |
 | Python 3 | 3.8+ | Pre-installed on Ubuntu 22.04 |
-| Wildcard DNS | — | Point `*.yourdomain.com` → your server IP |
+| Wildcard DNS | — | Configure `*.infra.baraderodevlabs.ar` for the server |
+| Tailscale Serve | — | Private HTTPS and tailnet policy; see [HTTPS](https.md) |
 
 **Minimum server size:** 2 vCPU / 4 GB RAM (handles ~14 tenants).
 
@@ -59,7 +60,9 @@ At minimum, set these three values:
 ```dotenv
 POSTGRES_PASSWORD=a-strong-random-password
 JWT_SECRET=another-strong-random-string-32-chars-min
-DOMAIN=yourdomain.com
+DOMAIN=infra.baraderodevlabs.ar
+ADMIN_ORIGIN=<actual-tailscale-https-origin>
+VERCEL_TOKEN_FILE=/absolute/path/to/protected-vercel-token
 ```
 
 > **Tip:** Generate secrets with `openssl rand -base64 32`
@@ -68,19 +71,25 @@ See [Configuration](configuration.md) for the full variable reference.
 
 ---
 
-## Step 4 — Start the stack
+## Step 4 — Configure private and public ingress
+
+Complete the external DNS, runtime token, tailnet, certificate and firewall
+prerequisites in [HTTPS](https.md) before starting.
+
+## Step 5 — Start the stack
 
 ```bash
 docker compose up -d
 ```
 
-This starts four shared services:
+This starts five shared services:
 
 | Container | Role |
 |---|---|
 | `supabase-db` | PostgreSQL — all tenant databases live here |
-| `supabase-nginx` | Reverse proxy — routes `<tenant>.yourdomain.com` |
-| `supabase-admin` | Management UI — `http://your-server-ip` |
+| `supafleet-caddy` | Public TLS ingress |
+| `supabase-nginx` | Internal tenant reverse proxy |
+| `supabase-admin` | Management UI — host loopback only |
 | `supabase-imgproxy` | Shared image transformation |
 
 Check they're running:
@@ -91,24 +100,25 @@ docker compose ps
 
 ---
 
-## Step 5 — First-time setup
+## Step 6 — First-time setup
 
-Open `http://your-server-ip` in a browser. You'll see the **Setup** page — set an admin password. This password protects the management UI.
+Open the private HTTPS URL reported by Tailscale Serve in an authorized tailnet
+browser. You'll see the **Setup** page — set an admin password.
 
 After setup, you're redirected to the **Dashboard**.
 
 ---
 
-## Step 6 — Create your first tenant
+## Step 7 — Create your first tenant
 
 ### Via the Web UI
 
 1. Click **New database** in the top-right
 2. Enter a name (lowercase, letters/digits/hyphens, 3–30 chars) — e.g. `myapp`
-3. Optionally override the site URL (defaults to `http://myapp.yourdomain.com`)
+3. Use the site URL `https://myapp.infra.baraderodevlabs.ar`
 4. Click **Create** — provisioning takes 15–30 seconds
 
-Once done, you'll see the tenant detail page with your API keys and endpoints.
+Once done, you'll see the tenant detail page with its endpoints and status.
 
 ### Via the CLI
 
@@ -120,22 +130,16 @@ Both methods produce the same result.
 
 ---
 
-## Step 7 — Connect your app
+## Step 8 — Connect your app
 
 ```js
 import { createClient } from '@supabase/supabase-js'
 
 const supabase = createClient(
-  'http://myapp.yourdomain.com',
-  'YOUR_ANON_KEY'           // shown in the admin UI after creation
+  'https://myapp.infra.baraderodevlabs.ar',
+  'YOUR_ANON_KEY'           // obtain through an approved secure channel
 )
 ```
-
----
-
-## Step 8 — Set up HTTPS (recommended for production)
-
-HTTP is fine for local testing. For production, follow the [HTTPS guide](https.md).
 
 ---
 

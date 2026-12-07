@@ -30,37 +30,46 @@ ${SECURITY_HEADERS}
     location /rest/v1/ {
         set $up_rest http://rest-${tenantName}:3000;
         proxy_pass $up_rest/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /graphql/v1 {
         set $up_rest http://rest-${tenantName}:3000;
         proxy_pass $up_rest/rpc/graphql;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
         proxy_set_header Content-Profile   graphql_public;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /auth/v1/ {
         set $up_auth http://auth-${tenantName}:9999;
         proxy_pass $up_auth/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /storage/v1/ {
         set $up_storage http://storage-${tenantName}:5000;
         proxy_pass $up_storage/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
         client_max_body_size 50m;
     }
 

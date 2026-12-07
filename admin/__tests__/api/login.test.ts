@@ -1,12 +1,10 @@
 /**
  * Tests for POST /api/auth/login
  *
- * Covers the happy path, bad-password rejection, setup-guard, and rate-limit
- * behaviour added in Phase 7.
+ * Covers authentication, origin checks, and concurrent verification limits.
  */
 
 import { NextRequest } from 'next/server'
-import { _resetStore } from '@/lib/rate-limit'
 
 // ── Module mocks ─────────────────────────────────────────────────────────────
 
@@ -28,18 +26,24 @@ const { POST } = require('@/app/api/auth/login/route') as typeof import('@/app/a
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function makeReq(body: Record<string, unknown>, ip = '1.2.3.4'): NextRequest {
+function makeReq(body: Record<string, unknown>): NextRequest {
   return new NextRequest('http://localhost/api/auth/login', {
     method:  'POST',
     headers: {
       host: 'localhost',
       origin: 'http://localhost',
       'content-type': 'application/json',
-      'x-forwarded-for': ip,
-      'x-real-ip': ip,
     },
     body:    JSON.stringify(body),
   })
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
 }
 
 const readyState = { setupComplete: true, adminPasswordHash: '$2b$10$hash' }
@@ -48,7 +52,6 @@ const readyState = { setupComplete: true, adminPasswordHash: '$2b$10$hash' }
 
 beforeEach(() => {
   jest.clearAllMocks()
-  _resetStore()
   mockReadState.mockReturnValue(readyState)
 })
 
@@ -74,7 +77,7 @@ describe('POST /api/auth/login', () => {
   })
 
   // Wrong password
-  it('returns 401 on wrong password (below limit)', async () => {
+  it('returns 401 on wrong password', async () => {
     mockVerify.mockResolvedValue(false)
     const res = await POST(makeReq({ password: 'bad' }))
     expect(res.status).toBe(401)
@@ -82,55 +85,92 @@ describe('POST /api/auth/login', () => {
     expect(body.error).toMatch(/invalid password/i)
   })
 
-  // Rate limiting — exceeded
-  it('returns 429 after too many failed attempts', async () => {
+  it('does not globally block login after repeated failures', async () => {
     mockVerify.mockResolvedValue(false)
-
-    // Exhaust the 5 default attempts.
-    for (let i = 0; i < 5; i++) {
-      await POST(makeReq({ password: 'bad' }, '5.5.5.5'))
-    }
-
-    // The 6th attempt should be blocked.
-    const res = await POST(makeReq({ password: 'bad' }, '5.5.5.5'))
-    expect(res.status).toBe(429)
-    expect(res.headers.get('Retry-After')).toBeTruthy()
-    const body = await res.json()
-    expect(body.error).toMatch(/too many/i)
-  })
-
-  // Forwarding headers are not trusted as client IPs.
-  it('does not let spoofed forwarding headers bypass the rate limit', async () => {
-    mockVerify.mockResolvedValue(false)
-
     for (let i = 0; i < 6; i++) {
-      await POST(makeReq({ password: 'bad' }, `10.0.0.${i + 1}`))
+      expect((await POST(makeReq({ password: 'bad' }))).status).toBe(401)
     }
-
     mockVerify.mockResolvedValue(true)
-    const res = await POST(makeReq({ password: 'correct' }, '192.168.1.99'))
-    expect(res.status).toBe(429)
+    expect((await POST(makeReq({ password: 'correct' }))).status).toBe(200)
   })
 
-  // Rate limiting — cleared on success
-  it('clears rate-limit history after a successful login', async () => {
-    mockVerify.mockResolvedValue(false)
+  it('limits concurrent verification without affecting another active login', async () => {
+    const first = deferred<boolean>()
+    const second = deferred<boolean>()
+    const third = deferred<boolean>()
+    const bothStarted = deferred<void>()
+    const thirdStarted = deferred<void>()
+    let thirdLogin: Promise<{ status: number }> | undefined
+    mockVerify.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => {
+      bothStarted.resolve()
+      return second.promise
+    })
 
-    // Build up 4 failures (below the 5-attempt limit).
-    for (let i = 0; i < 4; i++) {
-      await POST(makeReq({ password: 'bad' }, '7.7.7.7'))
+    const firstLogin = POST(makeReq({ password: 'first' }))
+    const secondLogin = POST(makeReq({ password: 'second' }))
+    try {
+      await Promise.race([
+        bothStarted.promise,
+        secondLogin.then(() => { throw new Error('Second verification did not start') }),
+      ])
+      const saturated = await POST(makeReq({ password: 'third' }))
+      expect(saturated.status).toBe(503)
+      expect(mockVerify).toHaveBeenCalledTimes(2)
+
+      first.resolve(true)
+      expect((await firstLogin).status).toBe(200)
+      mockVerify.mockImplementationOnce(() => {
+        thirdStarted.resolve()
+        return third.promise
+      })
+      thirdLogin = POST(makeReq({ password: 'third' }))
+      await Promise.race([
+        thirdStarted.promise,
+        thirdLogin.then(() => { throw new Error('Third verification did not start') }),
+      ])
+      expect(mockVerify).toHaveBeenCalledTimes(3)
+      expect((await POST(makeReq({ password: 'fourth' }))).status).toBe(503)
+      expect(mockVerify).toHaveBeenCalledTimes(3)
+
+      third.resolve(false)
+      second.resolve(false)
+      expect((await thirdLogin).status).toBe(401)
+      expect((await secondLogin).status).toBe(401)
+    } finally {
+      first.resolve(false)
+      second.resolve(false)
+      third.resolve(false)
+      await Promise.allSettled([firstLogin, secondLogin, ...(thirdLogin ? [thirdLogin] : [])])
     }
+  })
 
-    // Now login successfully.
-    mockVerify.mockResolvedValue(true)
-    const okRes = await POST(makeReq({ password: 'correct' }, '7.7.7.7'))
-    expect(okRes.status).toBe(200)
-
-    // The counter should be reset — we can fail 4 more times without being limited.
-    mockVerify.mockResolvedValue(false)
-    for (let i = 0; i < 4; i++) {
-      const res = await POST(makeReq({ password: 'bad' }, '7.7.7.7'))
-      expect(res.status).toBe(401)
+  it.each(['rejects', 'throws'])('releases capacity when bcrypt %s', async (failure) => {
+    const error = new Error('simulated bcrypt failure')
+    if (failure === 'rejects') mockVerify.mockRejectedValueOnce(error)
+    else mockVerify.mockImplementationOnce(() => { throw error })
+    await expect(POST(makeReq({ password: 'bad' }))).rejects.toBe(error)
+    const first = deferred<boolean>()
+    const second = deferred<boolean>()
+    const bothStarted = deferred<void>()
+    mockVerify.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => {
+      bothStarted.resolve()
+      return second.promise
+    })
+    const firstLogin = POST(makeReq({ password: 'first' }))
+    const secondLogin = POST(makeReq({ password: 'second' }))
+    try {
+      await Promise.race([
+        bothStarted.promise,
+        secondLogin.then(() => { throw new Error('Second verification did not start') }),
+      ])
+      first.resolve(true)
+      second.resolve(false)
+      expect((await firstLogin).status).toBe(200)
+      expect((await secondLogin).status).toBe(401)
+    } finally {
+      first.resolve(false)
+      second.resolve(false)
+      await Promise.allSettled([firstLogin, secondLogin])
     }
   })
 

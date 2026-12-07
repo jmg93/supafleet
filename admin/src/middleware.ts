@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { configuredAdminOrigin } from './lib/admin-origin'
 
 const SESSION_CHECK_PATH = '/api/auth/session-check'
 const SESSION_CHECK_HEADER = 'x-supafleet-session-check'
@@ -11,6 +12,12 @@ const PUBLIC_API_REQUESTS = new Set([
 ])
 
 type SessionStatus = 'authenticated' | 'unauthenticated' | 'uninitialized' | 'unavailable'
+
+function redirectTo(path: string, req: NextRequest) {
+  const origin = process.env.NODE_ENV === 'production' ? configuredAdminOrigin() : req.url
+  if (!origin) return new NextResponse('Admin HTTPS origin is not configured.', { status: 503 })
+  return NextResponse.redirect(new URL(path, origin))
+}
 
 async function getSessionStatus(req: NextRequest): Promise<SessionStatus> {
   const port = process.env.PORT ?? '3000'
@@ -53,10 +60,10 @@ export async function middleware(req: NextRequest) {
     if (status === 'uninitialized') return NextResponse.next()
     if (pathname === '/setup') {
       if (status === 'authenticated') {
-        return NextResponse.redirect(new URL('/dashboard', req.url))
+        return redirectTo('/dashboard', req)
       }
       if (status === 'unauthenticated') {
-        return NextResponse.redirect(new URL('/login', req.url))
+        return redirectTo('/login', req)
       }
     } else if (status === 'authenticated' || status === 'unauthenticated') {
       return NextResponse.json({ error: 'Already set up.' }, { status: 409 })
@@ -78,12 +85,12 @@ export async function middleware(req: NextRequest) {
   }
 
   if (status === 'uninitialized') {
-    return NextResponse.redirect(new URL('/setup', req.url))
+    return redirectTo('/setup', req)
   }
   if (status === 'unavailable') {
     return new NextResponse('Session state is unavailable.', { status: 503 })
   }
-  return NextResponse.redirect(new URL('/login', req.url))
+  return redirectTo('/login', req)
 }
 
 export const config = {

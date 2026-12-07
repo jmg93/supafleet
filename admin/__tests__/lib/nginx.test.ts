@@ -75,6 +75,21 @@ describe('writeTenantNginxConf', () => {
     expect(content).toContain('http://rest-client-two:3000')
   })
 
+  it('preserves the external Host and HTTPS for all tenant upstreams', () => {
+    writeTenantNginxConf('myapp', 'example.com')
+    const [, content] = (mockFs.writeFileSync as jest.Mock).mock.calls[0] as [string, string]
+    for (const header of [
+      'proxy_set_header Host              $http_host;',
+      'proxy_set_header X-Forwarded-Host  $http_host;',
+      'proxy_set_header X-Forwarded-Proto https;',
+      'proxy_set_header X-Forwarded-Port  $external_port;',
+      'proxy_set_header X-Forwarded-For   $http_x_forwarded_for;',
+    ]) {
+      expect(content.split(header)).toHaveLength(5)
+    }
+    expect(content).not.toContain('$proxy_add_x_forwarded_for')
+  })
+
   // Security-header assertions
   it('includes X-Content-Type-Options header', () => {
     writeTenantNginxConf('myapp', 'example.com')

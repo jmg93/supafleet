@@ -77,8 +77,9 @@ jobs:
               })
               interrupted.signal.throwIfAborted()
               const base = `http://127.0.0.1:${port}`
+              const adminOrigin = 'https://admin.example.test:8443'
               server = spawn(process.execPath, ['.next/standalone/server.js'], {
-                env: { ...process.env, PROJECT_DIR: projectDir, HOSTNAME: '127.0.0.1', PORT: String(port), NODE_ENV: 'production' },
+                env: { ...process.env, PROJECT_DIR: projectDir, ADMIN_ORIGIN: adminOrigin, HOSTNAME: '127.0.0.1', PORT: String(port), NODE_ENV: 'production' },
                 stdio: 'ignore',
               })
               server.on('error', (error) => { serverError = error })
@@ -87,6 +88,7 @@ jobs:
               })
               const request = (route, options = {}) => fetch(`${base}${route}`, {
                 ...options,
+                headers: { host: 'admin.example.test:8443', 'x-forwarded-proto': 'https', ...options.headers },
                 redirect: 'manual',
                 signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(5000)]),
               })
@@ -122,17 +124,24 @@ jobs:
               assert.equal((await request(script[1].replace(/&amp;/g, '&'))).status, 200, 'Setup page script')
               const root = await request('/')
               assert.ok([301, 302, 303, 307, 308].includes(root.status), 'GET / must redirect')
-              assert.equal(new URL(root.headers.get('location'), base).pathname, '/setup')
+              assert.equal(root.headers.get('location'), `${adminOrigin}/setup`)
               assert.equal((await request('/api/tenants')).status, 401, 'GET /api/tenants before initialization')
 
+              const insecureSetup = await request('/api/setup', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', origin: 'http://admin.example.test:8443' },
+                body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+              })
+              assert.equal(insecureSetup.status, 403, 'HTTP Origin must be rejected')
               const setup = await request('/api/setup', {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', origin: base, host: `127.0.0.1:${port}` },
+                headers: { 'content-type': 'application/json', origin: adminOrigin },
                 body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
               })
               assert.equal(setup.status, 200, 'POST /api/setup')
               const cookie = (setup.headers.get('set-cookie') || '').match(/(?:^|,\s*)(smdb_session=[^;,\s]+)/)
               assert.ok(cookie, 'Setup must emit a session cookie')
+              assert.match(setup.headers.get('set-cookie') || '', /;\s*secure(?:;|$)/i, 'Session cookie must be Secure')
               const authenticated = await request('/api/auth/session-check', {
                 headers: { cookie: cookie[1] },
               })
@@ -197,7 +206,7 @@ jobs:
       - name: Run shellcheck
         # --severity=warning: SC1091 (can't follow dynamic source paths) is
         # "info" level — only fail on real warnings/errors
-        run: shellcheck -x --severity=warning scripts/*.sh
+        run: shellcheck -x --severity=warning scripts/*.sh tests/h4-network.sh
 
   validate-compose:
     name: Validate docker-compose
@@ -210,3 +219,25 @@ jobs:
           cp .env.example .env
           # Use --no-interpolate to skip pulling the GHCR image during validation
           docker compose config --quiet --no-interpolate
+
+  test-admin-isolation:
+    name: Test admin network isolation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - name: Install existing admin dependencies
+        working-directory: admin
+        run: npm ci
+      - name: Install nftables if absent
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y nftables
+          fi
+      - name: Test nftables and systemd on the ephemeral runner
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP env SUPAFLEET_EPHEMERAL_TEST=1 bash tests/h4-network.sh
