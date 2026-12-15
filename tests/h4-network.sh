@@ -14,6 +14,7 @@ control_network=sf-h4-ci-control
 containers=(sf-h4-ci-admin sf-h4-ci-db sf-h4-ci-peer sf-h4-ci-control)
 policy=
 installed=0
+db_connection_result="Database connection test not yet attempted."
 
 for cmd in docker nft systemctl node curl timeout ip; do
   command -v "$cmd" >/dev/null || { echo "Missing required tool: $cmd" >&2; exit 1; }
@@ -35,6 +36,29 @@ cleanup() {
   trap - EXIT
   set +e
   if (( installed )); then
+    if (( result != 0 )); then
+      echo "=== H4 failure diagnostics ===" >&2
+      echo "$db_connection_result" >&2
+      echo "--- Links ---" >&2
+      ip -br link >&2
+      for name in "$network" "$control_network"; do
+        if docker network inspect "$name" >/dev/null 2>&1; then
+          echo "--- Docker network $name ---" >&2
+          docker network inspect "$name" >&2
+        fi
+      done
+      echo "--- Database DNS resolution for admin ---" >&2
+      timeout 5 docker exec sf-h4-ci-db getent hosts admin >&2
+      echo "--- H4 bridge table and counters ---" >&2
+      nft -a list table bridge supafleet_admin_bridge >&2
+      nft -a list counter bridge supafleet_admin_bridge blocked_ipv4 >&2
+      nft -a list counter bridge supafleet_admin_bridge blocked_ipv6 >&2
+      echo "--- H4 routed table and counter ---" >&2
+      nft -a list table inet supafleet_admin_routed >&2
+      nft -a list counter inet supafleet_admin_routed blocked >&2
+      echo "--- Complete nftables ruleset ---" >&2
+      nft -a list ruleset >&2
+    fi
     for name in "${containers[@]}"; do
       if docker inspect "$name" >/dev/null 2>&1; then
         docker rm -f "$name" >/dev/null || result=1
@@ -126,7 +150,7 @@ expect_blocked() {
 }
 
 check_isolation() {
-  local addr4 addr6 before after
+  local addr4 addr6 addr family before after status
   docker exec sf-h4-ci-admin node -e '
     const {Client}=require("/deps/node_modules/pg");
     const c=new Client({host:"db",user:"postgres",database:"postgres"});
@@ -138,15 +162,22 @@ check_isolation() {
   addr4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' sf-h4-ci-admin)
   addr6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' sf-h4-ci-admin)
   [[ -n "$addr4" && -n "$addr6" ]]
-  before=$(counter bridge supafleet_admin_bridge blocked_ipv4)
-  if docker exec sf-h4-ci-db timeout 3 bash -c 'exec 3<>/dev/tcp/admin/3000'; then
-    echo "Database connected to the administrative port." >&2
-    return 1
-  else
-    [[ $? == 124 ]] || { echo "Database connection failed for a reason other than timeout." >&2; return 1; }
-  fi
-  after=$(counter bridge supafleet_admin_bridge blocked_ipv4)
-  (( after > before )) || { echo "No nftables drop recorded for the database connection." >&2; return 1; }
+  for family in ipv4 ipv6; do
+    if [[ $family == ipv4 ]]; then addr=$addr4; else addr=$addr6; fi
+    before=$(counter bridge supafleet_admin_bridge "blocked_$family")
+    db_connection_result="Database -> admin $family ($addr:3000): attempting connection; counter before=$before."
+    if docker exec -e TARGET="$addr" sf-h4-ci-db timeout 3 bash -c 'exec 3<>/dev/tcp/$TARGET/3000'; then
+      status=0
+    else
+      status=$?
+    fi
+    db_connection_result="Database -> admin $family ($addr:3000): exit=$status (0=connected, 124=timeout); counter before=$before."
+    (( status != 0 )) || { echo "Database connected to the administrative port over $family." >&2; return 1; }
+    (( status == 124 )) || { echo "Database $family connection failed for a reason other than timeout." >&2; return 1; }
+    after=$(counter bridge supafleet_admin_bridge "blocked_$family")
+    db_connection_result="$db_connection_result Counter after=$after."
+    (( after > before )) || { echo "No nftables $family drop recorded for the database connection." >&2; return 1; }
+  done
   expect_blocked "$addr4" ipv4
   expect_blocked "$addr6" ipv6
   [[ $(curl --fail --silent --max-time 2 http://127.0.0.1:3000/) == OK ]]
