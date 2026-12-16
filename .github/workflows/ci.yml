@@ -267,4 +267,226 @@ jobs:
             sudo apt-get install -y nftables
           fi
       - name: Test nftables and systemd on the ephemeral runner
-        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP env SUPAFLEET_EPHEMERAL_TEST=1 bash tests/h4-network.sh
+        run: |
+          set -Eeuo pipefail
+          script=
+          hook=
+          remove_temporary_files() {
+            local result=$? cleanup_error=0
+            trap - EXIT INT TERM
+            set +e
+            if [[ -n "$script" ]]; then rm -f "$script" || cleanup_error=1; fi
+            if [[ -n "$hook" ]]; then rm -f "$hook" || cleanup_error=1; fi
+            if (( cleanup_error )); then
+              echo "Failed to remove diagnostic temporary files." >&2
+              (( result != 0 )) || result=1
+            fi
+            exit "$result"
+          }
+          trap remove_temporary_files EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          : > "$RUNNER_TEMP/h4-trace.log"
+          : > "$RUNNER_TEMP/h4-docker-raw.log"
+          script=$(mktemp "$GITHUB_WORKSPACE/tests/.h4-trace.XXXXXX")
+          hook=$(mktemp "$RUNNER_TEMP/h4-trace-hook.XXXXXX")
+
+          cat > "$hook" <<'HOOK'
+          trace_pid=
+          trace_owned=0
+          trace_original_started=0
+          trace_verify() {
+            node - "$RUNNER_TEMP/h4-trace.log" "$RUNNER_TEMP/h4-docker-raw.log" "$control_ipv4" "$admin_ipv4" <<'NODE'
+          const fs = require("node:fs");
+          const [traceFile, rawFile, source, destination] = process.argv.slice(2);
+          const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const rule = `ip daddr ${escape(destination)} iifname != "sfadmin0" tcp dport 3000 counter packets \\d+ bytes \\d+ drop # handle (\\d+)`;
+          const raw = fs.readFileSync(rawFile, "utf8").split("\n");
+          const rules = raw.map(line => line.trim().match(new RegExp(`^${rule}$`))).filter(Boolean);
+          if (rules.length !== 1) {
+            console.error("Expected exactly one Docker direct-access drop rule.");
+            process.exit(1);
+          }
+          const lines = fs.readFileSync(traceFile, "utf8").split("\n");
+          const packet = new RegExp(`^trace id ([0-9a-f]+) ip raw PREROUTING packet: .*\\bip saddr ${escape(source)}\\b.*\\bip daddr ${escape(destination)}\\b.*\\btcp sport 49002\\b.*\\btcp dport 3000\\b`);
+          const verdict = new RegExp(`^trace id ([0-9a-f]+) ip raw PREROUTING rule ${rule} \\(verdict drop\\)$`);
+          const packets = new Map();
+          for (const line of lines) {
+            const match = line.match(packet);
+            if (match) packets.set(match[1], line);
+            const drop = line.match(verdict);
+            if (drop && drop[2] === rules[0][1] && packets.has(drop[1])) {
+              console.log(`Verified original connection trace ID ${drop[1]}:`);
+              console.log(packets.get(drop[1]));
+              console.log(line);
+              process.exit(0);
+            }
+          }
+          console.error("No trace matched the original TCP tuple and Docker drop rule.");
+          process.exit(1);
+          NODE
+          }
+          trace_stop() {
+            local result=0 monitor_status proof= proof_found=0 tables
+            if (( trace_original_started )); then
+              for _ in {1..20}; do
+                if proof=$(trace_verify 2>&1); then
+                  echo "$proof"
+                  proof_found=1
+                  break
+                fi
+                if [[ -z "$trace_pid" ]] || ! kill -0 "$trace_pid" 2>/dev/null; then break; fi
+                sleep 0.1
+              done
+              if (( ! proof_found )); then
+                echo "Trace verification failed: $proof" >&2
+                result=1
+              fi
+              trace_original_started=0
+            fi
+            if [[ -n "$trace_pid" ]]; then
+              if kill -0 "$trace_pid" 2>/dev/null && kill -TERM "$trace_pid"; then
+                if wait "$trace_pid"; then monitor_status=0; else monitor_status=$?; fi
+                if (( monitor_status != 143 )); then
+                  echo "Trace monitor exited unexpectedly: $monitor_status." >&2
+                  result=1
+                fi
+              else
+                echo "Trace monitor stopped unexpectedly." >&2
+                wait "$trace_pid" || true
+                result=1
+              fi
+              trace_pid=
+            fi
+            if (( trace_owned )); then
+              if tables=$(nft list tables ip); then
+                if grep -Fxq 'table ip sf_h4_ci_trace' <<< "$tables"; then
+                  if nft delete table ip sf_h4_ci_trace; then
+                    trace_owned=0
+                  else
+                    echo "Failed to remove the diagnostic nftables table." >&2
+                    result=1
+                  fi
+                fi
+              else
+                echo "Failed to check the diagnostic nftables table." >&2
+                result=1
+              fi
+            fi
+            return "$result"
+          }
+          trace_exit() {
+            local original=$? trace_result=0 cleanup_result=0
+            trap - EXIT INT TERM
+            set +e
+            trace_stop || trace_result=$?
+            H4_DIAGNOSTIC_TEST_RESULT=$original
+            cleanup || cleanup_result=$?
+            if (( trace_result != 0 || cleanup_result != 0 )); then
+              echo "Diagnostic cleanup/verification status=$trace_result; H4 cleanup status=$cleanup_result." >&2
+            fi
+            if (( original != 0 )); then exit "$original"; fi
+            if (( trace_result != 0 || cleanup_result != 0 )); then exit 1; fi
+            exit 0
+          }
+          trap trace_exit EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          control_ipv4=$(docker inspect -f '{{with index .NetworkSettings.Networks "sf-h4-ci-control"}}{{.IPAddress}}{{end}}' sf-h4-ci-control)
+          admin_ipv4=$(docker inspect -f '{{with index .NetworkSettings.Networks "sf-h4-ci-admin"}}{{.IPAddress}}{{end}}' sf-h4-ci-admin)
+          [[ -n "$control_ipv4" && -n "$admin_ipv4" ]] || {
+            echo "Missing control or admin IPv4 address." >&2; exit 1;
+          }
+          if nft list table ip sf_h4_ci_trace >/dev/null 2>&1; then
+            echo "Diagnostic table already exists." >&2; exit 1
+          fi
+          trace_owned=1
+          nft -f - <<NFT
+          table ip sf_h4_ci_trace {
+            chain prerouting {
+              type filter hook prerouting priority -301; policy accept;
+              ip saddr $control_ipv4 ip daddr $admin_ipv4 tcp dport 3000 meta nftrace set 1
+            }
+          }
+          NFT
+          nft -a -n list chain ip raw PREROUTING > "$RUNNER_TEMP/h4-docker-raw.log"
+          stdbuf -oL nft -a -n monitor trace > "$RUNNER_TEMP/h4-trace.log" 2>&1 &
+          trace_pid=$!
+          ready=0
+          for attempt in 1 2 3; do
+            kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped before probe." >&2; exit 1; }
+            if docker exec -e TARGET="$admin_ipv4" sf-h4-ci-control node -e '
+              const s=require("net").connect({host:process.env.TARGET,port:3000,localPort:49001});
+              s.setTimeout(1000,()=>{s.destroy();process.exit(10)});
+              s.on("connect",()=>process.exit(11));
+              s.on("error",e=>{console.error(`Probe error: ${e.code}`);process.exit(12)});
+            '; then probe_status=0; else probe_status=$?; fi
+            (( probe_status == 10 )) || { echo "Unexpected probe exit: $probe_status." >&2; exit 1; }
+            for _ in {1..20}; do
+              if grep -F 'packet:' "$RUNNER_TEMP/h4-trace.log" |
+                 grep -F "ip saddr $control_ipv4" |
+                 grep -F "ip daddr $admin_ipv4" |
+                 grep -F "tcp sport 49001" |
+                 grep -F "tcp dport 3000" >/dev/null; then
+                ready=1
+                break
+              fi
+              kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped during probe." >&2; exit 1; }
+              sleep 0.1
+            done
+            (( ready )) && break
+          done
+          (( ready )) || { echo "Trace monitor did not capture the probe." >&2; exit 1; }
+          HOOK
+
+          python3 - "$script" <<'PY'
+          import pathlib
+          import sys
+
+          source = pathlib.Path("tests/h4-network.sh").read_text()
+          start = 'echo "=== Verify direct access from the control network is blocked ==="'
+          end = 'echo "=== Verify routed IPv4 and IPv6 nftables drops ==="'
+          diagnostic = 'if (( result != 0 )); then'
+          if source.count(start) != 1 or source.count(end) != 1 or source.count(diagnostic) != 1:
+              raise SystemExit("H4 trace insertion points not found uniquely")
+          before, direct = source.split(start)
+          direct, after = direct.split(end)
+          connection = 'const s=require("net").connect({host:process.env.TARGET,port:3000});'
+          invoke = 'if docker exec -e TARGET="$admin_ipv4" sf-h4-ci-control node -e'
+          if direct.count(connection) != 1 or direct.count(invoke) != 1:
+              raise SystemExit("H4 direct connection not found uniquely")
+          direct = direct.replace(connection, connection.replace('port:3000}', 'port:3000,localPort:49002}'))
+          direct = direct.replace(invoke, 'kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped before original connection." >&2; exit 1; }\ntrace_original_started=1\n' + invoke)
+          before = before.replace(diagnostic, 'if (( result != 0 || ${H4_DIAGNOSTIC_TEST_RESULT:-0} != 0 )); then')
+          cleanup_start = 'cleanup() {\n'
+          cleanup_end = '\n}\ntrap cleanup EXIT'
+          if before.count(cleanup_start) != 1 or before.count(cleanup_end) != 1:
+              raise SystemExit("H4 cleanup function not found uniquely")
+          prefix, cleanup = before.split(cleanup_start)
+          cleanup, suffix = cleanup.split(cleanup_end)
+          for old, new in (('      exit 1', '      return 1'), ('  exit "$result"', '  return "$result"')):
+              if cleanup.count(old) != 1:
+                  raise SystemExit("H4 cleanup exit not found uniquely")
+              cleanup = cleanup.replace(old, new)
+          before = prefix + cleanup_start + cleanup + "\n}\ntrap 'cleanup; exit $?' EXIT" + suffix
+          for command in ('rm -f "$dropin"', 'rm -f "$unit"', 'systemctl reset-failed docker.service'):
+              if before.count(command) != 1:
+                  raise SystemExit("H4 cleanup command not found uniquely")
+              before = before.replace(command, command + ' || result=1')
+          instrumented = (before + 'source "$H4_TRACE_HOOK"\n' + start + direct
+                          + "trace_stop\ntrap 'cleanup; exit $?' EXIT\ntrap - INT TERM\n" + end + after)
+          pathlib.Path(sys.argv[1]).write_text(instrumented)
+          PY
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP \
+            env SUPAFLEET_EPHEMERAL_TEST=1 H4_TRACE_HOOK="$hook" bash "$script"
+
+      - name: Upload H4 trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h4-network-trace
+          path: |
+            ${{ runner.temp }}/h4-trace.log
+            ${{ runner.temp }}/h4-docker-raw.log
+          if-no-files-found: warn
