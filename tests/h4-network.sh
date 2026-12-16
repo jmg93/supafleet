@@ -14,6 +14,7 @@ control_network=sf-h4-ci-control
 containers=(sf-h4-ci-admin sf-h4-ci-db sf-h4-ci-peer sf-h4-ci-control)
 policy=
 installed=0
+dnat_owned=0
 db_connection_result="Database connection test not yet attempted."
 
 for cmd in docker nft systemctl node curl timeout ip; do
@@ -30,11 +31,25 @@ existing_containers=$(docker ps -aq)
 for name in "$network" "$control_network"; do
   ! docker network inspect "$name" >/dev/null 2>&1 || { echo "Test network already exists: $name" >&2; exit 1; }
 done
+[[ -f ${H4_TRACE_HOOK:-} ]] || { echo "Missing H4 trace hook." >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$H4_TRACE_HOOK"
 
 cleanup() {
-  local result=$? name
-  trap - EXIT
+  local result=$? name tables cleanup_result=0 preserve_policy=0
+  trap - EXIT INT TERM
   set +e
+  trace_stop || { echo "H4 trace cleanup failed." >&2; cleanup_result=1; }
+  if (( dnat_owned )); then
+    if tables=$(nft list tables inet); then
+      if grep -Fxq 'table inet supafleet_h4_ci_dnat' <<< "$tables"; then
+        nft delete table inet supafleet_h4_ci_dnat || { echo "Failed to remove H4 test DNAT table." >&2; cleanup_result=1; }
+      fi
+    else
+      echo "Failed to check H4 test DNAT table." >&2
+      cleanup_result=1
+    fi
+  fi
   if (( installed )); then
     if (( result != 0 )); then
       echo "=== H4 failure diagnostics ===" >&2
@@ -61,39 +76,43 @@ cleanup() {
     fi
     for name in "${containers[@]}"; do
       if docker inspect "$name" >/dev/null 2>&1; then
-        docker rm -f "$name" >/dev/null || result=1
+        docker rm -f "$name" >/dev/null || cleanup_result=1
       fi
     done
     for name in "$network" "$control_network"; do
       if docker network inspect "$name" >/dev/null 2>&1; then
-        docker network rm "$name" >/dev/null || result=1
+        docker network rm "$name" >/dev/null || cleanup_result=1
       fi
     done
     if systemctl stop docker.service docker.socket && ! systemctl is-active --quiet docker.service; then
-      rm -f "$dropin"
-      systemctl stop supafleet-admin-firewall.service || result=1
-      rm -f "$unit"
-      systemctl daemon-reload || result=1
+      rm -f "$dropin" || cleanup_result=1
+      systemctl stop supafleet-admin-firewall.service || cleanup_result=1
+      rm -f "$unit" || cleanup_result=1
+      systemctl daemon-reload || cleanup_result=1
       if nft list table bridge supafleet_admin_bridge >/dev/null 2>&1; then
-        nft delete table bridge supafleet_admin_bridge || result=1
+        nft delete table bridge supafleet_admin_bridge || cleanup_result=1
       fi
       if nft list table inet supafleet_admin_routed >/dev/null 2>&1; then
-        nft delete table inet supafleet_admin_routed || result=1
+        nft delete table inet supafleet_admin_routed || cleanup_result=1
       fi
-      if nft list table inet supafleet_h4_ci_dnat >/dev/null 2>&1; then
-        nft delete table inet supafleet_h4_ci_dnat || result=1
-      fi
-      systemctl reset-failed docker.service
-      systemctl start docker.service || result=1
+      systemctl reset-failed docker.service || cleanup_result=1
+      systemctl start docker.service || cleanup_result=1
     else
       echo "Could not stop Docker; preserving the isolation rules and unit." >&2
-      exit 1
+      cleanup_result=1
+      preserve_policy=1
     fi
   fi
-  if [[ -n "$policy" ]]; then rm -f "$policy" || result=1; fi
+  if [[ -n "$policy" ]] && (( ! preserve_policy )); then rm -f "$policy" || cleanup_result=1; fi
+  if (( cleanup_result )); then
+    echo "H4 cleanup failed." >&2
+    (( result != 0 )) || result=1
+  fi
   exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "=== Install H4 firewall and start Docker ==="
 policy=$(mktemp "${RUNNER_TEMP:?}/supafleet-h4-policy.XXXXXX")
@@ -219,10 +238,16 @@ docker run --rm --network "$control_network" node:20-alpine node -e '
 '
 admin_ipv4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' sf-h4-ci-admin)
 admin_ipv6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' sf-h4-ci-admin)
+control_ipv4=$(docker inspect -f '{{with index .NetworkSettings.Networks "sf-h4-ci-control"}}{{.IPAddress}}{{end}}' sf-h4-ci-control)
+control_ipv6=$(docker inspect -f '{{with index .NetworkSettings.Networks "sf-h4-ci-control"}}{{.GlobalIPv6Address}}{{end}}' sf-h4-ci-control)
+[[ -n "$admin_ipv4" && -n "$admin_ipv6" && -n "$control_ipv4" && -n "$control_ipv6" ]] || {
+  echo "Missing control or admin IP address." >&2; exit 1;
+}
+trace_start
 echo "=== Verify direct access from the control network is blocked ==="
-before=$(counter inet supafleet_admin_routed blocked)
-if docker exec -e TARGET="$admin_ipv4" sf-h4-ci-control node -e '
-  const s=require("net").connect({host:process.env.TARGET,port:3000});
+trace_begin direct
+if docker exec -e TARGET="$admin_ipv4" -e SOURCE="$control_ipv4" sf-h4-ci-control node -e '
+  const s=require("net").connect({host:process.env.TARGET,port:3000,localAddress:process.env.SOURCE,localPort:49002});
   s.setTimeout(1500,()=>{s.destroy();process.exit(10)});
   s.on("connect",()=>process.exit(11));
   s.on("error",e=>{console.error(`Direct connection error: ${e.code}`);process.exit(12)});
@@ -231,15 +256,15 @@ if docker exec -e TARGET="$admin_ipv4" sf-h4-ci-control node -e '
 else
   status=$?
 fi
-after=$(counter inet supafleet_admin_routed blocked)
-echo "Direct control-to-admin connection: exit=$status, routed counter before=$before after=$after."
+echo "Direct control-to-admin connection: exit=$status."
 case $status in
   10) ;;
   11) echo "Control container connected directly to the administrative port." >&2; exit 1 ;;
   *) echo "Direct control-to-admin connection failed unexpectedly (exit=$status)." >&2; exit 1 ;;
 esac
-(( after > before )) || { echo "No routed nftables drop recorded for the direct control-to-admin connection." >&2; exit 1; }
+trace_verify direct
 echo "=== Verify routed IPv4 and IPv6 nftables drops ==="
+dnat_owned=1
 nft -f - <<NFT
 table inet supafleet_h4_ci_dnat {
   chain prerouting {
@@ -249,18 +274,30 @@ table inet supafleet_h4_ci_dnat {
   }
 }
 NFT
-for target in "$gateway4" "$gateway6"; do
+for family in ipv4 ipv6; do
+  if [[ $family == ipv4 ]]; then
+    target=$gateway4 source_ip=$control_ipv4 source_port=49003
+  else
+    target=$gateway6 source_ip=$control_ipv6 source_port=49004
+  fi
+  echo "=== Verify routed $family drop ==="
   before=$(counter inet supafleet_admin_routed blocked)
-  docker exec -e TARGET="$target" sf-h4-ci-control node -e '
-    const s=require("net").connect({host:process.env.TARGET,port:31337});
-    s.setTimeout(1500,()=>{s.destroy();process.exit(0)});
-    s.on("connect",()=>process.exit(1));
-    s.on("error",e=>{console.error(e.code);process.exit(2)});
-  '
+  trace_begin "$family"
+  if docker exec -e TARGET="$target" -e SOURCE="$source_ip" -e SOURCE_PORT="$source_port" sf-h4-ci-control node -e '
+    const s=require("net").connect({host:process.env.TARGET,port:31337,localAddress:process.env.SOURCE,localPort:Number(process.env.SOURCE_PORT)});
+    s.setTimeout(1500,()=>{s.destroy();process.exit(10)});
+    s.on("connect",()=>process.exit(11));
+    s.on("error",e=>{console.error(`DNAT connection error: ${e.code}`);process.exit(12)});
+  '; then status=0; else status=$?; fi
   after=$(counter inet supafleet_admin_routed blocked)
+  echo "Routed $family connection: exit=$status, counter before=$before after=$after."
+  (( status == 10 )) || { echo "Routed $family connection did not time out (exit=$status)." >&2; exit 1; }
   (( after > before )) || { echo "No routed nftables drop recorded for $target." >&2; exit 1; }
+  trace_verify "$family"
 done
 nft delete table inet supafleet_h4_ci_dnat
+dnat_owned=0
+trace_stop
 
 echo "=== Recreate administrative network and fixtures ==="
 old_network_id=$(docker network inspect -f '{{.Id}}' "$network")
