@@ -2,13 +2,19 @@ import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
 import { listTenants, createTenant, publicTenant, publicContainers, validateTenantName, TenantInputError, TenantOperationError } from '@/lib/tenant'
 import { hasValidOrigin } from '@/lib/csrf'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
 
 export async function GET() {
   if (!(await isAuthenticated())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  const tenants = await listTenants()
-  return NextResponse.json(tenants.map(({ name, dbName, siteUrl, createdAt, containers }) => (
-    { name, dbName, siteUrl, createdAt, containers: publicContainers(containers) }
-  )))
+  try {
+    const tenants = await listTenants()
+    return NextResponse.json(tenants.map(({ name, dbName, siteUrl, createdAt, containers }) => (
+      { name, dbName, siteUrl, createdAt, containers: publicContainers(containers) }
+    )))
+  } catch (error) {
+    if (error instanceof TenantFilesystemUnavailableError) return NextResponse.json({ error: error.message }, { status: 503 })
+    throw error
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -36,6 +42,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(publicTenant(config), { status: 201 })
   } catch (err: unknown) {
     if (err instanceof TenantInputError) return NextResponse.json({ error: err.message }, { status: 400 })
+    if (err instanceof TenantFilesystemUnavailableError) return NextResponse.json({ error: err.message }, { status: 503 })
     if (err instanceof TenantOperationError) return NextResponse.json({ error: err.message }, { status: 500 })
     return NextResponse.json({ error: 'Provisioning failed.' }, { status: 500 })
   }

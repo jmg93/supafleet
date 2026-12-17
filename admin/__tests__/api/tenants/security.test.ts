@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
 
 const mockAuth = jest.fn()
 const mockCreate = jest.fn()
@@ -59,6 +60,22 @@ it('returns only allowed fields from create, list and detail APIs', async () => 
     expect(body).not.toContain('synthetic-')
     expect(body).not.toMatch(/jwtSecret|anonKey|serviceRoleKey|s3Key|s3Secret|unexpected/)
   }
+})
+
+it('reports the filesystem lockout without treating it as success', async () => {
+  const error = new TenantFilesystemUnavailableError()
+  mockList.mockRejectedValue(error)
+  mockCreate.mockRejectedValue(error)
+  mockRead.mockImplementation(() => { throw error })
+  mockDelete.mockRejectedValue(error)
+  const responses = [
+    await collection.GET(),
+    await collection.POST(request('POST', { name: 'myapp' })),
+    await detail.GET(request('GET'), params),
+    await detail.DELETE(request('DELETE', { dropDb: true }), params),
+  ]
+  expect(responses.map((response) => response.status)).toEqual([503, 503, 503, 503])
+  for (const response of responses) expect((await response.json()).error).toBe(error.message)
 })
 
 it('rejects unauthenticated access without touching tenant operations', async () => {

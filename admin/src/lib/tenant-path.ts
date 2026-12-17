@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import { requireTenantFilesystem } from './tenant-filesystem'
 
 const reservedNames = new Set([
   'admin', 'api', 'www', 'localhost', 'con', 'prn', 'aux', 'nul',
@@ -26,6 +27,7 @@ export function tenantPath(base: string, name: string, suffix = ''): string {
 }
 
 export function checkDirectory(dir: string, create = false): boolean {
+  requireTenantFilesystem()
   const absolute = path.resolve(dir)
   const root = path.parse(absolute).root
   let current = root
@@ -46,6 +48,7 @@ export function checkDirectory(dir: string, create = false): boolean {
 }
 
 export function checkFile(file: string): boolean {
+  requireTenantFilesystem()
   try {
     const stat = fs.lstatSync(file)
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Unsafe tenant file.')

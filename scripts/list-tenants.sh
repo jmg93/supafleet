@@ -3,6 +3,12 @@
 
 set -euo pipefail
 
+h3_unavailable() {
+  echo "Tenant management is temporarily unavailable until filesystem isolation is secured." >&2
+  return 1
+}
+h3_unavailable
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 

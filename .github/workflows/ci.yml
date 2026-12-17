@@ -235,6 +235,9 @@ jobs:
         # "info" level — only fail on real warnings/errors
         run: shellcheck -x --severity=warning scripts/*.sh tests/h4-network.sh
 
+      - name: Run shellcheck for H3 test
+        run: shellcheck -x --severity=warning tests/h3-imgproxy.sh
+
   validate-compose:
     name: Validate docker-compose
     runs-on: ubuntu-latest
@@ -246,6 +249,29 @@ jobs:
           cp .env.example .env
           # Use --no-interpolate to skip pulling the GHCR image during validation
           docker compose config --quiet --no-interpolate
+
+  test-h3-imgproxy:
+    name: Test H3 imgproxy storage mount
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Verify tenant CLI lockdown
+        run: |
+          for script in scripts/add-tenant.sh scripts/remove-tenant.sh scripts/list-tenants.sh; do
+            if output=$(bash "$script" 2>&1); then
+              echo "$script unexpectedly succeeded." >&2
+              exit 1
+            fi
+            [[ "$output" == *"Tenant management is temporarily unavailable"* ]] || {
+              echo "$script did not report the H3 lockdown." >&2
+              exit 1
+            }
+          done
+      - name: Test read-only imgproxy storage on the ephemeral runner
+        run: bash tests/h3-imgproxy.sh
 
   test-admin-isolation:
     name: Test admin network isolation

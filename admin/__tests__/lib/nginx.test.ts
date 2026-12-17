@@ -2,6 +2,7 @@ import path from 'path'
 
 // Mock fs before importing the module under test
 jest.mock('fs')
+jest.mock('../../src/lib/tenant-filesystem', () => ({ requireTenantFilesystem: jest.fn() }))
 import fs from 'fs'
 
 import { writeTenantNginxConf, removeTenantNginxConf } from '../../src/lib/nginx'

@@ -2,6 +2,8 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 
+jest.mock('../../src/lib/tenant-filesystem', () => ({ requireTenantFilesystem: jest.fn() }))
+
 describe('tenant nginx filesystem safety', () => {
   let project: string
   let nginx: typeof import('../../src/lib/nginx')

@@ -2,6 +2,7 @@ import Docker from 'dockerode'
 import fs from 'fs'
 import path from 'path'
 import { finished } from 'stream/promises'
+import { requireTenantFilesystem } from './tenant-filesystem'
 
 export const docker = new Docker({ socketPath: '/var/run/docker.sock' })
 
@@ -76,6 +77,7 @@ async function startContainer(opts: Docker.ContainerCreateOptions, onCreated?: (
 }
 
 export async function startTenantContainers(cfg: TenantContainerConfig, onCreated?: (id: string) => void): Promise<void> {
+  requireTenantFilesystem()
   const { tenantName: n, dbName, jwtSecret, anonKey, serviceRoleKey, s3Key, s3Secret, siteUrl, hostStoragePath } = cfg
   const s = smtp()
   const imgs = resolveImages()

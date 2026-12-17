@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { isAuthenticated } from '@/lib/auth'
 import { readTenantConfig, restartTenantContainers, restartSingleTenantContainer, upgradeTenant, TenantInputError } from '@/lib/tenant'
 import { hasValidOrigin } from '@/lib/csrf'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
 
 type Params = { params: Promise<{ name: string }> }
 
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest, { params }: Params) {
     }
   } catch (error) {
     if (error instanceof TenantInputError) return NextResponse.json({ error: error.message }, { status: 400 })
+    if (error instanceof TenantFilesystemUnavailableError) return NextResponse.json({ error: error.message }, { status: 503 })
     return NextResponse.json({ error: 'Tenant lookup failed.' }, { status: 500 })
   }
 

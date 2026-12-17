@@ -10,6 +10,7 @@ import {
 } from './docker'
 import { writeTenantNginxConf, removeTenantNginxConf } from './nginx'
 import { TenantInputError, validateTenantName, tenantPath, checkDirectory, checkFile } from './tenant-path'
+import { requireTenantFilesystem } from './tenant-filesystem'
 
 export { TenantInputError, validateTenantName } from './tenant-path'
 
@@ -140,6 +141,7 @@ async function withTenantLock<T>(name: string, operation: () => Promise<T>): Pro
 export async function createTenant(name: string, siteUrl: string): Promise<TenantConfig> {
   validateTenantName(name)
   const safeUrl = validateSiteUrl(name, siteUrl)
+  requireTenantFilesystem()
   return withTenantLock(name, async () => {
     const dir = tenantDir(name)
     const storage = tenantPath(STORAGE_DIR, name)

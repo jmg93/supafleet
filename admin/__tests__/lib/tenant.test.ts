@@ -9,6 +9,7 @@ jest.mock('../../src/lib/docker',  () => ({}))
 jest.mock('../../src/lib/db',      () => ({}))
 jest.mock('../../src/lib/nginx',   () => ({}))
 jest.mock('../../src/lib/jwt-gen', () => ({}))
+jest.mock('../../src/lib/tenant-filesystem', () => ({ requireTenantFilesystem: jest.fn() }))
 
 // ── tenantDbName ──────────────────────────────────────────────────────────────
 

@@ -8,6 +8,7 @@ import StatusDot from '@/components/StatusDot'
 import CopyButton from '@/components/CopyButton'
 import DeleteTenantButton from './DeleteTenantButton'
 import ContainerActions from './ContainerActions'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
 
 type Props = { params: Promise<{ name: string }> }
 
@@ -27,7 +28,15 @@ export default async function TenantPage({ params }: Props) {
   if (!(await isAuthenticated())) redirect('/login')
 
   const { name } = await params
-  const cfg = readTenantConfig(name)
+  let cfg: ReturnType<typeof readTenantConfig>
+  try {
+    cfg = readTenantConfig(name)
+  } catch (error) {
+    if (error instanceof TenantFilesystemUnavailableError) {
+      return <Shell><p role="alert" className="text-red-400">{error.message}</p></Shell>
+    }
+    throw error
+  }
   if (!cfg) notFound()
 
   const containers = await getTenantStatus(name)

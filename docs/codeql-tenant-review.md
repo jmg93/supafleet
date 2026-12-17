@@ -26,3 +26,22 @@ H3 and the related filesystem isolation condition remain pending. Windows also
 does not provide equivalent `O_NOFOLLOW` behavior. No CodeQL alerts are
 suppressed, and passing unit tests alone does not establish CodeQL results or
 the safety of a hostile filesystem.
+
+The shared imgproxy storage mount is configured read-only. On an ephemeral
+GitHub-hosted Linux runner, `tests/h3-imgproxy.sh` checks the Compose setting
+and is intended to verify that imgproxy can transform a local image while its
+storage mount denies writes. This test must pass in Actions before its runtime
+behavior is considered validated. The mount does not prevent host processes or
+other authorized writers from replacing paths. Tenant Storage mounts remain
+writable. H3 remains open until filesystem operations and the Docker
+bind-mount boundary are protected and verified.
+imgproxy can still read the shared Storage tree; this mount does not provide
+per-tenant read isolation. The admin retains its project mount and Docker
+socket, so a compromised admin or a privileged host process remains trusted.
+
+Until that work is complete, tenant listing, creation, deletion, restart and
+upgrade through the admin and the tenant shell scripts fail closed. Existing
+tenant containers and their Storage services are not stopped by this change.
+The lockout is unconditional: it must not be bypassed merely by repeating
+pathname checks. Tests of the older tenant logic mock the lockout and do not
+establish filesystem safety.
