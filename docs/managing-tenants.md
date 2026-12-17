@@ -8,11 +8,11 @@ A **tenant** is a fully isolated Supabase-compatible project: its own PostgreSQL
 
 ### Web UI
 
-1. Log in to the admin UI (`http://your-server-ip`)
+1. Log in to the private HTTPS URL reported by Tailscale Serve
 2. Click **New database**
 3. Fill in:
    - **Name** — lowercase, letters/digits/hyphens, 3–30 characters (e.g. `myapp`, `client-acme`)
-   - **Site URL** *(optional)* — overrides the default `http://<name>.<DOMAIN>`
+   - **Site URL** *(optional)* — defaults to `https://<name>.<DOMAIN>`
 4. Click **Create**
 
 Provisioning takes 15–30 seconds. You'll be redirected to the tenant detail page.
@@ -20,7 +20,7 @@ Provisioning takes 15–30 seconds. You'll be redirected to the tenant detail pa
 ### CLI
 
 ```bash
-# With default URL (http://myapp.yourdomain.com)
+# With default URL (https://myapp.infra.baraderodevlabs.ar)
 ./scripts/add-tenant.sh myapp
 
 # With a custom URL
@@ -37,10 +37,9 @@ Click any tenant on the dashboard. The detail page shows:
 
 - **Services** — live status tiles for `auth`, `rest`, and `storage` containers, including the running image version tag.  The **Actions** panel below lets you restart individual services or upgrade all containers to the latest images.
 - **API endpoints** — REST, Auth, Storage, and GraphQL URLs
-- **Anon key** — public key for browser/mobile clients
-- **Service role key** — privileged key for server-side code (keep secret)
 - **Database name** — PostgreSQL database name (`tenant_<name>`)
-- **Quick start** — copy-ready `createClient` snippet
+
+Credentials are not returned by the UI or tenant API.
 
 ### CLI
 
@@ -61,7 +60,7 @@ client-acme          running         running         running         https://cli
 
 ```bash
 # Get tenant config + container status
-curl -s http://your-server-ip/api/tenants/myapp \
+curl -s https://<tailscale-serve-host>/api/tenants/myapp \
   -H "Cookie: smdb_session=<token>"
 ```
 
@@ -75,8 +74,8 @@ Each tenant exposes a standard Supabase-compatible API surface:
 import { createClient } from '@supabase/supabase-js'
 
 const supabase = createClient(
-  'https://myapp.yourdomain.com',   // API URL
-  'YOUR_ANON_KEY'                   // Anon key from the admin UI
+  'https://myapp.infra.baraderodevlabs.ar',
+  'YOUR_ANON_KEY'                   // obtain through an approved secure channel
 )
 ```
 

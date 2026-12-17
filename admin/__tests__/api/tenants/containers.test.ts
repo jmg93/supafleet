@@ -3,6 +3,7 @@
  */
 
 import { NextRequest } from 'next/server'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
 
 // ── Module mocks ─────────────────────────────────────────────────────────────
 
@@ -14,6 +15,7 @@ const mockUpgrade = jest.fn()
 
 jest.mock('@/lib/auth',   () => ({ isAuthenticated: () => mockIsAuthenticated() }))
 jest.mock('@/lib/tenant', () => ({
+  TenantInputError: class extends Error {},
   readTenantConfig:             (...a: unknown[]) => mockReadTenantConfig(...a),
   restartTenantContainers:      (...a: unknown[]) => mockRestartAll(...a),
   restartSingleTenantContainer: (...a: unknown[]) => mockRestartSingle(...a),
@@ -29,7 +31,11 @@ const { POST } = require('@/app/api/tenants/[name]/containers/route') as
 function makeReq(body: Record<string, unknown>): NextRequest {
   return new NextRequest('http://localhost/api/tenants/myapp/containers', {
     method:  'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      host: 'localhost',
+      origin: 'http://localhost',
+      'content-type': 'application/json',
+    },
     body:    JSON.stringify(body),
   })
 }
@@ -58,6 +64,13 @@ describe('auth guard', () => {
 // ── 404 when tenant is unknown ────────────────────────────────────────────────
 
 describe('tenant lookup', () => {
+  it('reports the filesystem lockout before performing a container action', async () => {
+    mockReadTenantConfig.mockImplementation(() => { throw new TenantFilesystemUnavailableError() })
+    const res = await POST(makeReq({ action: 'upgrade' }), FAKE_PARAMS)
+    expect(res.status).toBe(503)
+    expect(mockUpgrade).not.toHaveBeenCalled()
+  })
+
   it('returns 404 when tenant does not exist', async () => {
     mockReadTenantConfig.mockReturnValue(null)
     const res = await POST(makeReq({ action: 'restart' }), FAKE_PARAMS)
@@ -125,7 +138,11 @@ describe('unknown action', () => {
   it('returns 400 when body is not valid JSON', async () => {
     const req = new NextRequest('http://localhost/api/tenants/myapp/containers', {
       method:  'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        host: 'localhost',
+        origin: 'http://localhost',
+        'content-type': 'application/json',
+      },
       body:    'not-json',
     })
     const res = await POST(req, FAKE_PARAMS)

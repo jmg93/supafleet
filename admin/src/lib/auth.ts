@@ -3,8 +3,9 @@ import jwt from 'jsonwebtoken'
 import { cookies } from 'next/headers'
 import { getSessionSecret, readState } from './state'
 
-const COOKIE = 'smdb_session'
-const EXPIRY = '12h'
+export const SESSION_COOKIE_NAME = 'smdb_session'
+const SESSION_MAX_AGE = 60 * 60 * 12
+const SESSION_EXPIRY = '12h'
 
 export async function hashPassword(password: string): Promise<string> {
   return bcrypt.hash(password, 12)
@@ -15,13 +16,18 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
 }
 
 export function createSessionToken(): string {
-  return jwt.sign({ admin: true }, getSessionSecret(), { expiresIn: EXPIRY })
+  return jwt.sign({ admin: true }, getSessionSecret(), {
+    expiresIn: SESSION_EXPIRY,
+    algorithm: 'HS256',
+  })
 }
 
 export function verifySessionToken(token: string): boolean {
   try {
-    jwt.verify(token, getSessionSecret())
-    return true
+    const payload = jwt.verify(token, getSessionSecret(), {
+      algorithms: ['HS256'],
+    })
+    return typeof payload === 'object' && payload !== null && payload.admin === true
   } catch {
     return false
   }
@@ -29,19 +35,20 @@ export function verifySessionToken(token: string): boolean {
 
 export async function getSession(): Promise<boolean> {
   const store = await cookies()
-  const token = store.get(COOKIE)?.value
+  const token = store.get(SESSION_COOKIE_NAME)?.value
   if (!token) return false
   return verifySessionToken(token)
 }
 
-export function sessionCookieOptions(token: string) {
+export function sessionCookieOptions(token: string, maxAge = SESSION_MAX_AGE) {
   return {
-    name: COOKIE,
+    name: SESSION_COOKIE_NAME,
     value: token,
     httpOnly: true,
     sameSite: 'lax' as const,
     path: '/',
-    maxAge: 60 * 60 * 12,
+    secure: process.env.NODE_ENV === 'production',
+    maxAge,
   }
 }
 

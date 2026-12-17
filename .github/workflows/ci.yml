@@ -31,6 +31,196 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Build
+        run: npm run build
+
+      - name: Test standalone HTTP behavior
+        run: |
+          mkdir -p .next/standalone/.next/static .next/standalone/public
+          cp -R .next/static/. .next/standalone/.next/static/
+          cp -R public/. .next/standalone/public/
+
+          node <<'NODE'
+          const assert = require('node:assert/strict')
+          const { spawn } = require('node:child_process')
+          const { randomBytes } = require('node:crypto')
+          const fs = require('node:fs')
+          const http = require('node:http')
+          const net = require('node:net')
+          const os = require('node:os')
+          const path = require('node:path')
+
+          async function main() {
+            const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'supafleet-ci-'))
+            let server
+            let stopped
+            let serverError
+            const interrupted = new AbortController()
+            const onSigterm = () => interrupted.abort(new Error('Interrupted by SIGTERM.'))
+            const onSigint = () => interrupted.abort(new Error('Interrupted by SIGINT.'))
+            process.on('SIGTERM', onSigterm)
+            process.on('SIGINT', onSigint)
+            try {
+              assert.ok(path.isAbsolute(projectDir), 'Temporary project directory must be absolute.')
+              const checkout = fs.realpathSync(path.resolve('..'))
+              const relative = path.relative(checkout, fs.realpathSync(projectDir))
+              assert.ok(
+                relative !== '' && (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)),
+                'Temporary project directory must be outside the checkout.',
+              )
+              const port = await new Promise((resolve, reject) => {
+                const listener = net.createServer()
+                listener.once('error', reject)
+                listener.listen(0, '127.0.0.1', () => {
+                  const port = listener.address().port
+                  listener.close((error) => error ? reject(error) : resolve(port))
+                })
+              })
+              interrupted.signal.throwIfAborted()
+              const base = `http://127.0.0.1:${port}`
+              const adminOrigin = 'https://admin.example.test:8443'
+              server = spawn(process.execPath, ['.next/standalone/server.js'], {
+                env: { ...process.env, PROJECT_DIR: projectDir, ADMIN_ORIGIN: adminOrigin, HOSTNAME: '127.0.0.1', PORT: String(port), NODE_ENV: 'production' },
+                stdio: 'ignore',
+              })
+              server.on('error', (error) => { serverError = error })
+              stopped = new Promise((resolve) => {
+                server.once('close', resolve)
+              })
+              const request = (route, options = {}) => new Promise((resolve, reject) => {
+                const req = http.request(`${base}${route}`, {
+                  method: options.method ?? 'GET',
+                  headers: { host: 'admin.example.test:8443', ...options.headers },
+                  signal: AbortSignal.any([interrupted.signal, AbortSignal.timeout(5000)]),
+                }, (res) => {
+                  const chunks = []
+                  res.on('data', (chunk) => chunks.push(chunk))
+                  res.on('error', reject)
+                  res.on('end', () => {
+                    const headers = new Headers()
+                    for (let i = 0; i < res.rawHeaders.length; i += 2) {
+                      headers.append(res.rawHeaders[i], res.rawHeaders[i + 1])
+                    }
+                    resolve({
+                      status: res.statusCode,
+                      headers,
+                      text: async () => Buffer.concat(chunks).toString('utf8'),
+                    })
+                  })
+                })
+                req.on('error', reject)
+                req.end(options.body)
+              })
+
+              const deadline = Date.now() + 30000
+              let ready = false
+              while (Date.now() < deadline) {
+                interrupted.signal.throwIfAborted()
+                if (serverError) throw serverError
+                if (server.exitCode !== null || server.signalCode !== null) {
+                  throw new Error('Standalone server exited before becoming ready.')
+                }
+                try {
+                  await request('/api/health')
+                  ready = true
+                  break
+                } catch {
+                  interrupted.signal.throwIfAborted()
+                  await new Promise((resolve) => setTimeout(resolve, 250))
+                }
+              }
+              assert.ok(ready, 'Standalone server did not become ready within 30 seconds.')
+
+              const health = await request('/api/health')
+              assert.equal(health.status, 200, 'GET /api/health')
+              const initialSession = await request('/api/auth/session-check')
+              assert.equal(initialSession.status, 404, 'Uninitialized session status')
+              assert.equal(initialSession.headers.get('x-supafleet-session-check'), 'uninitialized')
+              const setupPage = await request('/setup')
+              assert.equal(setupPage.status, 200, 'GET /setup before initialization')
+              const script = (await setupPage.text()).match(/src="(\/_next\/static\/[^"]+\.js[^"]*)"/)
+              assert.ok(script, 'Setup page must reference a Next.js script')
+              assert.equal((await request(script[1].replace(/&amp;/g, '&'))).status, 200, 'Setup page script')
+              const root = await request('/')
+              assert.ok([301, 302, 303, 307, 308].includes(root.status), 'GET / must redirect')
+              assert.equal(root.headers.get('location'), `${adminOrigin}/setup`)
+              assert.equal((await request('/api/tenants')).status, 401, 'GET /api/tenants before initialization')
+
+              const insecureSetup = await request('/api/setup', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', origin: 'http://admin.example.test:8443' },
+                body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+              })
+              assert.equal(insecureSetup.status, 403, 'HTTP Origin must be rejected')
+              for (const origin of [undefined, 'https://attacker.example', 'ftp://admin.example.test:8443']) {
+                const rejected = await request('/api/setup', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json', ...(origin ? { origin } : {}) },
+                  body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+                })
+                assert.equal(rejected.status, 403, 'Missing or invalid Origin must be rejected')
+              }
+              const setup = await request('/api/setup', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', origin: adminOrigin },
+                body: JSON.stringify({ password: randomBytes(24).toString('hex') }),
+              })
+              assert.equal(setup.status, 200, 'POST /api/setup')
+              const cookie = (setup.headers.get('set-cookie') || '').match(/(?:^|,\s*)(smdb_session=[^;,\s]+)/)
+              assert.ok(cookie, 'Setup must emit a session cookie')
+              assert.match(setup.headers.get('set-cookie') || '', /;\s*secure(?:;|$)/i, 'Session cookie must be Secure')
+              const authenticated = await request('/api/auth/session-check', {
+                headers: { cookie: cookie[1] },
+              })
+              assert.equal(authenticated.status, 204, 'Authenticated session status')
+              assert.equal(authenticated.headers.get('x-supafleet-session-check'), 'authenticated')
+              const authenticatedRoot = await request('/', { headers: { cookie: cookie[1] } })
+              assert.ok([301, 302, 303, 307, 308].includes(authenticatedRoot.status), 'Authenticated GET / must redirect')
+              assert.equal(new URL(authenticatedRoot.headers.get('location'), base).pathname, '/dashboard')
+              assert.equal((await request('/api/tenants')).status, 401, 'GET /api/tenants without a cookie after setup')
+            } finally {
+              try {
+                if (server) {
+                  if (server.exitCode === null && server.signalCode === null) server.kill('SIGTERM')
+                  const killTimeout = setTimeout(() => {
+                    if (server.exitCode === null && server.signalCode === null) server.kill('SIGKILL')
+                  }, 5000)
+                  let closeTimeout
+                  try {
+                    await Promise.race([
+                      stopped,
+                      new Promise((_, reject) => {
+                        closeTimeout = setTimeout(() => reject(new Error('Standalone server did not stop.')), 10000)
+                      }),
+                    ])
+                    if (server.pid !== undefined && server.exitCode === null && server.signalCode === null) {
+                      throw new Error('Standalone server termination could not be verified.')
+                    }
+                    if (serverError) throw serverError
+                  } finally {
+                    clearTimeout(killTimeout)
+                    clearTimeout(closeTimeout)
+                  }
+                }
+              } finally {
+                try {
+                  fs.rmSync(projectDir, { recursive: true, force: true })
+                } finally {
+                  process.off('SIGTERM', onSigterm)
+                  process.off('SIGINT', onSigint)
+                }
+              }
+            }
+            interrupted.signal.throwIfAborted()
+            console.log('Standalone HTTP checks passed.')
+          }
+
+          main().catch((error) => {
+            console.error(error)
+            process.exitCode = 1
+          })
+          NODE
+
   validate-shell:
     name: Validate shell scripts
     runs-on: ubuntu-latest
@@ -43,7 +233,10 @@ jobs:
       - name: Run shellcheck
         # --severity=warning: SC1091 (can't follow dynamic source paths) is
         # "info" level — only fail on real warnings/errors
-        run: shellcheck -x --severity=warning scripts/*.sh
+        run: shellcheck -x --severity=warning scripts/*.sh tests/h4-network.sh
+
+      - name: Run shellcheck for H3 test
+        run: shellcheck -x --severity=warning tests/h3-imgproxy.sh
 
   validate-compose:
     name: Validate docker-compose
@@ -56,3 +249,236 @@ jobs:
           cp .env.example .env
           # Use --no-interpolate to skip pulling the GHCR image during validation
           docker compose config --quiet --no-interpolate
+
+  test-h3-imgproxy:
+    name: Test H3 imgproxy storage mount
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Verify tenant CLI lockdown
+        run: |
+          for script in scripts/add-tenant.sh scripts/remove-tenant.sh scripts/list-tenants.sh; do
+            if output=$(bash "$script" 2>&1); then
+              echo "$script unexpectedly succeeded." >&2
+              exit 1
+            fi
+            [[ "$output" == *"Tenant management is temporarily unavailable"* ]] || {
+              echo "$script did not report the H3 lockdown." >&2
+              exit 1
+            }
+          done
+      - name: Test read-only imgproxy storage on the ephemeral runner
+        run: bash tests/h3-imgproxy.sh
+
+  test-admin-isolation:
+    name: Test admin network isolation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - name: Install existing admin dependencies
+        working-directory: admin
+        run: npm ci
+      - name: Install nftables if absent
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y nftables
+          fi
+      - name: Test nftables and systemd on the ephemeral runner
+        run: |
+          set -Eeuo pipefail
+          hook=
+          remove_temporary_files() {
+            local result=$? cleanup_error=0
+            trap - EXIT INT TERM
+            set +e
+            if [[ -n "$hook" ]]; then rm -f "$hook" || cleanup_error=1; fi
+            if (( cleanup_error )); then
+              echo "Failed to remove diagnostic temporary files." >&2
+              (( result != 0 )) || result=1
+            fi
+            exit "$result"
+          }
+          trap remove_temporary_files EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          : > "$RUNNER_TEMP/h4-trace.log"
+          : > "$RUNNER_TEMP/h4-docker-raw.log"
+          : > "$RUNNER_TEMP/h4-routed.log"
+          hook=$(mktemp "$RUNNER_TEMP/h4-trace-hook.XXXXXX")
+
+          cat > "$hook" <<'HOOK'
+          trace_pid=
+          trace_owned=0
+          trace_offset=0
+          trace_attempt=
+          trace_verify() {
+            local attempt=$1 proof=
+            [[ "$trace_attempt" == "$attempt" ]] || { echo "Wrong trace attempt: $attempt." >&2; return 1; }
+            for _ in {1..20}; do
+              if proof=$(trace_analyze "$attempt" 2>&1); then
+                echo "$proof"
+                trace_attempt=
+                return 0
+              fi
+              kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped during $attempt." >&2; return 1; }
+              sleep 0.1
+            done
+            echo "Trace verification failed for $attempt: $proof" >&2
+            return 1
+          }
+          trace_analyze() {
+            node - "$RUNNER_TEMP/h4-trace.log" "$RUNNER_TEMP/h4-docker-raw.log" "$RUNNER_TEMP/h4-routed.log" "$trace_offset" "$1" "$control_ipv4" "$control_ipv6" "$admin_ipv4" "$admin_ipv6" "$gateway4" "$gateway6" <<'NODE'
+          const fs = require("node:fs");
+          const [traceFile, rawFile, routedFile, offset, attempt, control4, control6, admin4, admin6, gateway4, gateway6] = process.argv.slice(2);
+          const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const ipv6 = attempt === "ipv6";
+          const source = ipv6 ? control6 : control4;
+          const admin = ipv6 ? admin6 : admin4;
+          const gateway = ipv6 ? gateway6 : gateway4;
+          const port = attempt === "direct" ? 49002 : ipv6 ? 49004 : 49003;
+          const family = ipv6 ? "ip6" : "ip";
+          const canonical = address => ipv6 ? new URL(`http://[${address}]/`).hostname : address;
+          const tuple = (line, destination, dport) => {
+            const match = line.match(new RegExp(`\\b${family} saddr (\\S+).*\\b${family} daddr (\\S+).*\\btcp sport (\\d+).*\\btcp dport (\\d+)\\b`));
+            return match && canonical(match[1]) === canonical(source) &&
+              canonical(match[2]) === canonical(destination) &&
+              Number(match[3]) === port && Number(match[4]) === dport;
+          };
+          const rawRule = `ip daddr ${escape(admin4)} iifname != "sfadmin0" tcp dport 3000 counter packets \\d+ bytes \\d+ drop # handle (\\d+)`;
+          const rawRules = fs.readFileSync(rawFile, "utf8").split("\n").map(line => line.trim().match(new RegExp(`^${rawRule}$`))).filter(Boolean);
+          const routedRules = fs.readFileSync(routedFile, "utf8").split("\n").map(line => line.trim()).filter(line =>
+            /^oifname "sfadmin0" tcp dport 3000 counter name "?blocked"? drop # handle \d+$/.test(line));
+          if (attempt === "direct" ? rawRules.length !== 1 : routedRules.length !== 1) {
+            throw new Error("Expected exactly one matching drop rule in the ruleset snapshot.");
+          }
+          const lines = fs.readFileSync(traceFile).subarray(Number(offset)).toString("utf8").split("\n");
+          const packets = new Map(), translated = new Map();
+          for (const line of lines) {
+            const match = line.match(/^trace id ([0-9a-f]+) (.+)$/);
+            if (!match) continue;
+            const [, id, event] = match;
+            const entry = attempt === "direct" ? "ip raw PREROUTING packet: " : "inet supafleet_h4_ci_dnat prerouting packet: ";
+            if (event.startsWith(entry) && tuple(event, attempt === "direct" ? admin : gateway, attempt === "direct" ? 3000 : 31337)) packets.set(id, line);
+            if (packets.has(id) && event.startsWith("inet supafleet_admin_routed forward packet: ") && tuple(event, admin, 3000)) translated.set(id, line);
+            const drop = attempt === "direct"
+              ? event.match(new RegExp(`^ip raw PREROUTING rule ${rawRule} \\(verdict drop\\)$`))
+              : event === `inet supafleet_admin_routed forward rule ${routedRules[0]} (verdict drop)`;
+            if (packets.has(id) && drop && (attempt === "direct" ? drop[1] === rawRules[0][1] : translated.has(id))) {
+              console.log(`Verified ${attempt} trace ID ${id}:`);
+              console.log(packets.get(id));
+              if (translated.has(id)) console.log(translated.get(id));
+              console.log(line);
+              process.exit(0);
+            }
+          }
+          console.error("No single trace ID matched the expected tuple and drop rule.");
+          process.exit(1);
+          NODE
+          }
+          trace_stop() {
+            local result=0 monitor_status tables
+            if [[ -n "$trace_pid" ]]; then
+              if kill -0 "$trace_pid" 2>/dev/null && kill -TERM "$trace_pid"; then
+                if wait "$trace_pid"; then monitor_status=0; else monitor_status=$?; fi
+                if (( monitor_status != 143 )); then
+                  echo "Trace monitor exited unexpectedly: $monitor_status." >&2
+                  result=1
+                fi
+              else
+                echo "Trace monitor stopped unexpectedly." >&2
+                wait "$trace_pid" || true
+                result=1
+              fi
+              trace_pid=
+            fi
+            if (( trace_owned )); then
+              if tables=$(nft list tables inet); then
+                if grep -Fxq 'table inet sf_h4_ci_trace' <<< "$tables"; then
+                  if nft delete table inet sf_h4_ci_trace; then
+                    trace_owned=0
+                  else
+                    echo "Failed to remove the diagnostic nftables table." >&2
+                    result=1
+                  fi
+                fi
+              else
+                echo "Failed to check the diagnostic nftables table." >&2
+                result=1
+              fi
+            fi
+            return "$result"
+          }
+          trace_begin() {
+            kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped before $1." >&2; return 1; }
+            trace_offset=$(wc -c < "$RUNNER_TEMP/h4-trace.log")
+            trace_attempt=$1
+          }
+          trace_start() {
+          if nft list table inet sf_h4_ci_trace >/dev/null 2>&1; then
+            echo "Diagnostic table already exists." >&2; exit 1
+          fi
+          trace_owned=1
+          nft -f - <<NFT
+          table inet sf_h4_ci_trace {
+            chain prerouting {
+              type filter hook prerouting priority -301; policy accept;
+              ip saddr $control_ipv4 ip daddr $admin_ipv4 tcp sport { 49001, 49002 } tcp dport 3000 meta nftrace set 1
+              ip saddr $control_ipv4 ip daddr $gateway4 tcp sport 49003 tcp dport 31337 meta nftrace set 1
+              ip6 saddr $control_ipv6 ip6 daddr $gateway6 tcp sport 49004 tcp dport 31337 meta nftrace set 1
+            }
+          }
+          NFT
+          nft -a -n list chain ip raw PREROUTING > "$RUNNER_TEMP/h4-docker-raw.log"
+          nft -a -n list chain inet supafleet_admin_routed forward > "$RUNNER_TEMP/h4-routed.log"
+          stdbuf -oL nft -a -n monitor trace > "$RUNNER_TEMP/h4-trace.log" 2>&1 &
+          trace_pid=$!
+          ready=0
+          for attempt in 1 2 3; do
+            kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped before probe." >&2; exit 1; }
+            if docker exec -e TARGET="$admin_ipv4" -e SOURCE="$control_ipv4" sf-h4-ci-control node -e '
+              const s=require("net").connect({host:process.env.TARGET,port:3000,localAddress:process.env.SOURCE,localPort:49001});
+              s.setTimeout(1000,()=>{s.destroy();process.exit(10)});
+              s.on("connect",()=>process.exit(11));
+              s.on("error",e=>{console.error(`Probe error: ${e.code}`);process.exit(12)});
+            '; then probe_status=0; else probe_status=$?; fi
+            (( probe_status == 10 )) || { echo "Unexpected probe exit: $probe_status." >&2; exit 1; }
+            for _ in {1..20}; do
+              if grep -F 'packet:' "$RUNNER_TEMP/h4-trace.log" |
+                 grep -F "ip saddr $control_ipv4" |
+                 grep -F "ip daddr $admin_ipv4" |
+                 grep -F "tcp sport 49001" |
+                 grep -F "tcp dport 3000" >/dev/null; then
+                ready=1
+                break
+              fi
+              kill -0 "$trace_pid" 2>/dev/null || { echo "Trace monitor stopped during probe." >&2; exit 1; }
+              sleep 0.1
+            done
+            (( ready )) && break
+          done
+          (( ready )) || { echo "Trace monitor did not capture the probe." >&2; exit 1; }
+          }
+          HOOK
+
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP \
+            env SUPAFLEET_EPHEMERAL_TEST=1 H4_TRACE_HOOK="$hook" bash tests/h4-network.sh
+
+      - name: Upload H4 trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h4-network-trace
+          path: |
+            ${{ runner.temp }}/h4-trace.log
+            ${{ runner.temp }}/h4-docker-raw.log
+            ${{ runner.temp }}/h4-routed.log
+          if-no-files-found: warn

@@ -56,7 +56,9 @@ Yes, if the Docker images support ARM. Most Supabase images publish `linux/arm64
 
 ### Can I use supafleet without a domain name?
 
-Yes, for local development or testing. Set `DOMAIN=localhost` and access tenants at `http://<name>.localhost`. Some browsers resolve `*.localhost` to `127.0.0.1` natively; others may need `/etc/hosts` entries.
+The production ingress is fixed to `*.infra.baraderodevlabs.ar`. Local Next.js
+development can use localhost, but the production Compose ingress requires the
+DNS, certificates and private access described in [HTTPS](https.md).
 
 ---
 
@@ -94,11 +96,14 @@ Yes — see [Backup & Restore: Migrating to a new server](backup-restore.md#migr
 
 ### Is the admin UI exposed to the internet?
 
-Yes, by default — it's the default vhost on port 80. It is protected by a password **and** a login rate limiter (5 failed attempts per IP per 15 minutes), but you should also put it behind HTTPS for production. See the [HTTPS guide](https.md).
+The Compose configuration publishes it only on host loopback and does not
+route it through public Caddy or Nginx. Private HTTPS requires Tailscale Serve,
+tailnet policy and host firewall configuration; see the [HTTPS guide](https.md).
+These external protections are not configured automatically.
 
 ### What happens if someone tries to brute-force the admin password?
 
-The login endpoint (`POST /api/auth/login`) enforces a sliding-window rate limit. After 5 consecutive failed attempts from the same IP within a 15-minute window, subsequent requests receive an HTTP 429 response with a `Retry-After` header. The counter resets automatically after the window expires, or immediately upon a successful login. This is handled in-process — no external rate-limiting infrastructure is required.
+The login endpoint does not currently limit password attempts over time or by IP. It permits two concurrent password verifications per Node process and returns HTTP 503 when saturated; this limits resource usage, not brute-force attempts. Restrict access to trusted clients until a rate limit based on a trusted client identity is configured.
 
 ### Why does the admin container need the Docker socket?
 

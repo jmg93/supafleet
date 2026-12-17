@@ -24,11 +24,21 @@ export class NextResponse {
   ) {
     return new NextResponse(data, init)
   }
+
+  static next() {
+    return new NextResponse(null)
+  }
+
+  static redirect(url: URL) {
+    return new NextResponse(null, { status: 307, headers: { location: url.toString() } })
+  }
 }
 
 export class NextRequest {
   readonly url: string
+  readonly nextUrl: URL
   readonly headers: Map<string, string>
+  readonly method: string
   private _rawBody: string
 
   constructor(
@@ -36,6 +46,8 @@ export class NextRequest {
     init?: { body?: string; headers?: Record<string, string>; method?: string },
   ) {
     this.url = url
+    this.nextUrl = new URL(url)
+    this.method = init?.method ?? 'GET'
     this._rawBody = init?.body ?? '{}'
     this.headers = new Map(
       Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),

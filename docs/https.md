@@ -1,165 +1,59 @@
-# HTTPS / TLS Setup
+# HTTPS and private administration
 
-For production deployments, all traffic should be served over HTTPS. This guide covers two approaches: **Caddy** (recommended — automatic certificates) and **Nginx + Certbot**.
+The public tenant path is Internet → Caddy (TLS) → internal Nginx → tenant
+services. The administrative path is tailnet → Tailscale Serve (TLS) →
+`127.0.0.1:3000` → admin. Public Caddy and Nginx do not route to admin.
 
----
+## External prerequisites — not configured by this repository
 
-## Option A — Caddy (recommended)
+- Configure only `*.infra.baraderodevlabs.ar` to reach the server, including
+  the Vercel DNS-01 challenge. Do not change the main site's apex or `www`
+  records. Supply a protected, host-local token file through `VERCEL_TOKEN_FILE`;
+  it must be readable by the Compose secret mount. Do not put its contents in
+  the repository, image, build arguments, or `.env`.
+- Enable Tailscale HTTPS certificates and MagicDNS for the actual tailnet,
+  authorize the server and administrators, and restrict access with tailnet
+  policy. On the host, after reviewing its existing Serve configuration, an
+  operator can configure the private proxy with `tailscale serve --bg 3000`.
+  Set `ADMIN_ORIGIN` to the actual HTTPS origin reported by Tailscale, including
+  any non-default port and without a path or trailing slash. Do not enable
+  Funnel. An absent or invalid production origin blocks admin redirects and
+  mutations.
+- Configure and verify OCI NSG, host firewall, and Docker networking so that
+  only Caddy's public 80/443 are reachable from the Internet. Block direct
+  access to Docker bridge addresses and administrative services. Loopback
+  publication alone is not a substitute for firewall verification: Docker
+  releases before 28 have known same-L2 localhost publishing limitations.
+- Restrict local users and Docker access on the host. A local process can
+  reach the loopback admin port, and access to the Docker socket is effectively
+  host-root access. Check that `172.30.177.0/24` does not overlap existing
+  host, Docker, tailnet, or cloud networks before deployment.
+- Install and verify the host policy for `sfadmin0` before running the panel;
+  see [administrative network isolation](admin-network-isolation.md). The
+  Compose network name alone does not enforce the policy.
 
-[Caddy](https://caddyserver.com/) automatically provisions and renews TLS certificates via Let's Encrypt. It's the simplest option.
+The Caddy image is built from pinned official ARM64-capable base manifests and
+a pinned Vercel plugin commit. The token is mounted as a runtime file. Caddy
+certificate storage is persistent and must be protected. The plugin build,
+DNS-01, certificate issuance and network isolation must be verified in the
+target environment; none is established by this document.
 
-### 1. Add Caddy to `docker-compose.yml`
+## Proxy contract and migration
 
-```yaml
-services:
-  caddy:
-    image: caddy:2-alpine
-    container_name: supabase-caddy
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    networks:
-      - supabase-net
+Caddy discards incoming forwarding headers and sets a single client address,
+the original Host (including its port), and HTTPS. Nginx accepts tenant
+traffic only from Caddy's fixed edge-network address and forwards the Host,
+external port and HTTPS to tenant services. Do not grant untrusted containers
+access to the edge network or privileges allowing IP spoofing; no forwarded
+header is used as an authenticated client identity.
 
-volumes:
-  caddy_data:
-  caddy_config:
-```
+Existing `nginx/conf.d/*.conf` files generated before this change retain the
+old forwarding rules. Review and migrate them before enabling traffic; do not
+recreate or delete tenants merely to update proxy configuration. Also review
+existing tenant site URLs for HTTPS. Restart/reload and verify the actual
+configuration only through an approved deployment procedure.
 
-> Remove the `ports` section from the `supabase-nginx` service (Caddy will proxy to it).
-
-### 2. Create `caddy/Caddyfile`
-
-```
-*.yourdomain.com {
-    reverse_proxy supabase-nginx:80
-    tls {
-        dns <your-dns-provider>
-    }
-}
-
-yourdomain.com {
-    reverse_proxy supabase-nginx:80
-}
-```
-
-For wildcard certificates, Caddy needs DNS challenge. See [Caddy DNS providers](https://caddyserver.com/docs/automatic-https#dns-challenge) for the right plugin for your registrar (Cloudflare, Route53, etc.).
-
-**If you don't need wildcard** (tenants on a subdomain of a subdomain, or you add each tenant manually), you can use HTTP challenge instead:
-
-```
-myapp.yourdomain.com {
-    reverse_proxy supabase-nginx:80
-}
-```
-
-### 3. Start
-
-```bash
-docker compose up -d caddy
-```
-
-Caddy will obtain certificates automatically on first request.
-
----
-
-## Option B — Nginx + Certbot
-
-If you prefer to manage certificates manually or use an existing Nginx setup on the host.
-
-### 1. Install Certbot
-
-```bash
-sudo apt-get install -y certbot python3-certbot-nginx
-```
-
-### 2. Obtain a wildcard certificate
-
-```bash
-sudo certbot certonly \
-  --manual \
-  --preferred-challenges dns \
-  -d "*.yourdomain.com" \
-  -d "yourdomain.com"
-```
-
-Follow the prompts to add a DNS TXT record. This requires manual renewal every 90 days unless you use a DNS plugin.
-
-### 3. Configure host Nginx
-
-Create `/etc/nginx/sites-available/supafleet`:
-
-```nginx
-server {
-    listen 80;
-    server_name *.yourdomain.com yourdomain.com;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    server_name *.yourdomain.com yourdomain.com;
-
-    ssl_certificate     /etc/letsencrypt/live/yourdomain.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/yourdomain.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         HIGH:!aNULL:!MD5;
-
-    location / {
-        proxy_pass         http://127.0.0.1:80;
-        proxy_set_header   Host $host;
-        proxy_set_header   X-Real-IP $remote_addr;
-        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto https;
-    }
-}
-```
-
-```bash
-sudo ln -s /etc/nginx/sites-available/supafleet /etc/nginx/sites-enabled/
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-### 4. Auto-renewal
-
-```bash
-sudo crontab -e
-# Add:
-0 3 * * * certbot renew --quiet --post-hook "systemctl reload nginx"
-```
-
----
-
-## Updating tenant site URLs
-
-After enabling HTTPS, update each tenant's site URL so auth redirects work correctly.
-
-Currently this requires re-creating the tenant. A future release will add a "change site URL" feature in the admin UI.
-
-For now, if you provisioned tenants before enabling HTTPS:
-
-```bash
-# Remove and re-create with the https:// URL
-./scripts/remove-tenant.sh myapp          # keeps the database
-./scripts/add-tenant.sh myapp https://myapp.yourdomain.com
-```
-
-The database is preserved when `--drop-db` is not passed, so no data is lost.
-
----
-
-## DNS setup
-
-Point a wildcard DNS A record at your server:
-
-| Record | Type | Value |
-|---|---|---|
-| `*.yourdomain.com` | A | `<your-server-ip>` |
-| `yourdomain.com` | A | `<your-server-ip>` |
-
-DNS propagation can take up to 48 hours, but typically completes in minutes with major providers.
+The admin app uses Secure cookies in production and requires an HTTPS Origin
+for mutations. Tailscale Serve, DNS, certificates, firewall rules and the
+actual installed images must be independently verified before it is safe to
+consider the deployment protected.

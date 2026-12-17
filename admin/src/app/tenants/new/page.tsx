@@ -9,8 +9,6 @@ import CopyButton from '@/components/CopyButton'
 interface CreatedTenant {
   name:           string
   siteUrl:        string
-  anonKey:        string
-  serviceRoleKey: string
   dbName:         string
 }
 
@@ -60,13 +58,7 @@ export default function NewTenantPage() {
           </div>
 
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 space-y-5">
-            <p className="text-sm text-yellow-400 bg-yellow-400/10 border border-yellow-400/20 rounded-lg px-4 py-3">
-              Copy your keys now — the JWT secret won&apos;t be shown again on this screen.
-            </p>
-
             {[
-              { label: 'Anon key (public)',        value: created.anonKey },
-              { label: 'Service role key (secret)', value: created.serviceRoleKey },
               { label: 'REST API',                 value: `${created.siteUrl}/rest/v1/` },
               { label: 'Auth API',                 value: `${created.siteUrl}/auth/v1/` },
               { label: 'Storage API',              value: `${created.siteUrl}/storage/v1/` },

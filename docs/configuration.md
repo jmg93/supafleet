@@ -12,7 +12,9 @@ These **must** be set before running `docker compose up` for the first time.
 |---|---|---|
 | `POSTGRES_PASSWORD` | `s3cr3t-pg-pass` | Master password for the PostgreSQL superuser. Used by all services to connect to the database. |
 | `JWT_SECRET` | `my-32-char-secret` | JWT secret for the admin/shared database. **Each tenant gets its own JWT secret** — this one is only used by shared infrastructure. Must be at least 32 characters. |
-| `DOMAIN` | `example.com` | Base domain. Tenants are reachable at `<name>.$DOMAIN`. |
+| `DOMAIN` | `infra.baraderodevlabs.ar` | Base domain matching the public Caddy wildcard. |
+| `ADMIN_ORIGIN` | Actual Tailscale Serve HTTPS origin | Required exact private origin, including any non-default port, without a path or trailing slash. |
+| `VERCEL_TOKEN_FILE` | `/absolute/path/to/protected-vercel-token` | Host path to the runtime DNS-01 secret file, outside the repository. |
 
 > **Tip:** Generate strong secrets with:
 > ```bash

@@ -5,6 +5,9 @@ import { listTenants } from '@/lib/tenant'
 import Shell from '@/components/Shell'
 import StatusDot from '@/components/StatusDot'
 import type { ContainerStatus } from '@/lib/docker'
+import { TenantFilesystemUnavailableError } from '@/lib/tenant-filesystem'
+
+export const dynamic = 'force-dynamic'
 
 function allRunning(containers: ContainerStatus[]) {
   return containers.every((c) => c.status === 'running')
@@ -20,7 +23,15 @@ function overallStatus(containers: ContainerStatus[]): 'running' | 'stopped' | '
 export default async function DashboardPage() {
   if (!(await isAuthenticated())) redirect('/login')
 
-  const tenants = await listTenants()
+  let tenants: Awaited<ReturnType<typeof listTenants>>
+  try {
+    tenants = await listTenants()
+  } catch (error) {
+    if (error instanceof TenantFilesystemUnavailableError) {
+      return <Shell><p role="alert" className="text-red-400">{error.message}</p></Shell>
+    }
+    throw error
+  }
   const domain  = process.env.DOMAIN ?? 'localhost'
 
   return (

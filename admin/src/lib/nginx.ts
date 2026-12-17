@@ -1,7 +1,8 @@
 import fs from 'fs'
 import path from 'path'
+import { checkDirectory, checkFile, tenantPath, validateTenantName } from './tenant-path'
 
-const CONF_DIR = path.join(process.env.PROJECT_DIR ?? '/project', 'nginx', 'conf.d')
+const CONF_DIR = path.resolve(process.env.PROJECT_DIR ?? '/project', 'nginx', 'conf.d')
 
 /**
  * Security headers shared by every tenant virtual host.
@@ -22,6 +23,11 @@ const SECURITY_HEADERS = `
     add_header Content-Security-Policy  "default-src 'none';"             always;`
 
 export function writeTenantNginxConf(tenantName: string, domain: string): void {
+  validateTenantName(tenantName)
+  if (domain.length > 253 || !domain.split('.').every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))) {
+    throw new Error('Invalid tenant domain.')
+  }
+  const file = tenantPath(CONF_DIR, tenantName, '.conf')
   const conf = `server {
     listen 80;
     server_name ${tenantName}.${domain};
@@ -30,37 +36,46 @@ ${SECURITY_HEADERS}
     location /rest/v1/ {
         set $up_rest http://rest-${tenantName}:3000;
         proxy_pass $up_rest/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /graphql/v1 {
         set $up_rest http://rest-${tenantName}:3000;
         proxy_pass $up_rest/rpc/graphql;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
         proxy_set_header Content-Profile   graphql_public;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /auth/v1/ {
         set $up_auth http://auth-${tenantName}:9999;
         proxy_pass $up_auth/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
     }
 
     location /storage/v1/ {
         set $up_storage http://storage-${tenantName}:5000;
         proxy_pass $up_storage/;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-For   $http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host  $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Port  $external_port;
         client_max_body_size 50m;
     }
 
@@ -70,11 +85,11 @@ ${SECURITY_HEADERS}
     }
 }
 `
-  fs.mkdirSync(CONF_DIR, { recursive: true })
-  fs.writeFileSync(path.join(CONF_DIR, `${tenantName}.conf`), conf)
+  checkDirectory(CONF_DIR, true)
+  fs.writeFileSync(file, conf, { flag: 'wx' })
 }
 
 export function removeTenantNginxConf(tenantName: string): void {
-  const p = path.join(CONF_DIR, `${tenantName}.conf`)
-  if (fs.existsSync(p)) fs.unlinkSync(p)
+  const file = tenantPath(CONF_DIR, tenantName, '.conf')
+  if (checkDirectory(CONF_DIR) && checkFile(file)) fs.unlinkSync(file)
 }

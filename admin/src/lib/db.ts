@@ -1,4 +1,4 @@
-import { Client, Pool } from 'pg'
+import { Client, Pool, escapeIdentifier } from 'pg'
 import fs from 'fs'
 import path from 'path'
 
@@ -11,16 +11,18 @@ const baseConfig = {
 }
 
 export async function createTenantDatabase(dbName: string): Promise<void> {
+  const identifier = tenantDatabaseIdentifier(dbName)
   const client = new Client(baseConfig)
   await client.connect()
   try {
-    await client.query(`CREATE DATABASE "${dbName}"`)
+    await client.query(`CREATE DATABASE ${identifier}`)
   } finally {
     await client.end()
   }
 }
 
 export async function dropTenantDatabase(dbName: string): Promise<void> {
+  const identifier = tenantDatabaseIdentifier(dbName)
   const client = new Client(baseConfig)
   await client.connect()
   try {
@@ -30,10 +32,17 @@ export async function dropTenantDatabase(dbName: string): Promise<void> {
       FROM   pg_stat_activity
       WHERE  datname = $1 AND pid <> pg_backend_pid()
     `, [dbName])
-    await client.query(`DROP DATABASE IF EXISTS "${dbName}"`)
+    await client.query(`DROP DATABASE IF EXISTS ${identifier}`)
   } finally {
     await client.end()
   }
+}
+
+function tenantDatabaseIdentifier(dbName: string): string {
+  if (!/^tenant_[a-z][a-z0-9_]{1,28}[a-z0-9]$/.test(dbName)) {
+    throw new Error('Invalid tenant database identifier.')
+  }
+  return escapeIdentifier(dbName)
 }
 
 export async function initTenantDatabase(

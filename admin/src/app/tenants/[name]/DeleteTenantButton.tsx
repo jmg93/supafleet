@@ -9,17 +9,28 @@ export default function DeleteTenantButton({ name }: { name: string }) {
   const [dropDb, setDropDb]   = useState(false)
   const [loading, setLoading] = useState(false)
   const [confirm, setConfirm] = useState('')
+  const [error, setError] = useState('')
 
   async function handleDelete() {
     if (confirm !== name) return
     setLoading(true)
-    const res = await fetch(`/api/tenants/${name}`, {
-      method:  'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify({ dropDb }),
-    })
-    setLoading(false)
-    if (res.ok) router.push('/dashboard')
+    setError('')
+    try {
+      const res = await fetch(`/api/tenants/${name}`, {
+        method:  'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ dropDb }),
+      })
+      if (res.ok) router.push('/dashboard')
+      else {
+        const body = await res.json()
+        setError(body.error ?? 'Tenant deletion failed.')
+      }
+    } catch {
+      setError('Tenant deletion failed. Check the tenant state before retrying.')
+    } finally {
+      setLoading(false)
+    }
   }
 
   return (
@@ -66,6 +77,8 @@ export default function DeleteTenantButton({ name }: { name: string }) {
                 className="w-full bg-gray-950 border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white font-mono placeholder-gray-700 focus:outline-none focus:border-red-700"
               />
             </div>
+
+            {error && <p role="alert" className="text-xs text-red-400 mb-4">{error}</p>}
 
             <div className="flex gap-3">
               <button

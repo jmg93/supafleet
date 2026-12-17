@@ -48,7 +48,7 @@ export default function ContainerActions({ tenantName, hasUnhealthy }: Props) {
     }
 
     try {
-      const res  = await fetch(`/api/tenants/${tenantName}/containers`, {
+      const res  = await fetch(`/api/tenants/${encodeURIComponent(tenantName)}/containers`, {
         method:  'POST',
         headers: { 'content-type': 'application/json' },
         body:    JSON.stringify(body),

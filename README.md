@@ -38,8 +38,9 @@ One server
 │
 ├── supabase-db        (PostgreSQL — all tenant databases live here)
 ├── supabase-imgproxy  (shared image processing)
-├── supabase-nginx     (reverse proxy — port 80/443)
-└── supabase-admin     (management UI — http://your-server-ip)
+├── supafleet-caddy    (public HTTPS ingress — ports 80/443)
+├── supabase-nginx     (internal tenant reverse proxy)
+└── supabase-admin     (private UI — loopback via Tailscale Serve)
          │
          ├─ tenant: myapp   → rest-myapp / auth-myapp / storage-myapp
          ├─ tenant: client2 → rest-client2 / auth-client2 / storage-client2
@@ -73,29 +74,30 @@ cd supafleet
 cp .env.example .env
 nano .env   # set POSTGRES_PASSWORD, JWT_SECRET, DOMAIN
 
-# 3. Start  (pulls pre-built image from GHCR — no build step needed)
+# 3. Configure the external prerequisites in docs/https.md first.
+#    Then start the stack; admin and Caddy are built locally.
 make up
 # or: docker compose up -d
 
 # 4. Open your browser
-# → http://your-server-ip
+# → the private HTTPS URL reported by Tailscale Serve
 # Set an admin password on first visit, then create databases from the UI.
 ```
 
-Point `*.yourdomain.com` (wildcard DNS) at your server and each tenant will be reachable at `<name>.yourdomain.com`.
+Configure only `*.infra.baraderodevlabs.ar` for the public tenant ingress.
 
 ---
 
 ## Web UI
 
-After `docker compose up`, open `http://your-server-ip` in a browser.
+After configuring Tailscale Serve, open its private HTTPS URL in a browser.
 
 | Screen | Description |
 |---|---|
 | **Setup** | First-run: set an admin password |
 | **Dashboard** | List all tenant databases with live container status |
 | **New database** | Name your tenant, optionally override the site URL |
-| **Tenant detail** | Copy API keys, endpoints, quick-start snippet; delete |
+| **Tenant detail** | View endpoints and service status; delete |
 | **Container actions** | Restart individual services or upgrade containers to latest images — no SSH needed |
 
 ---
@@ -128,8 +130,8 @@ Each tenant exposes a standard Supabase-compatible API:
 import { createClient } from '@supabase/supabase-js'
 
 const supabase = createClient(
-  'http://myapp.yourdomain.com',   // shown in the admin UI
-  'YOUR_ANON_KEY'                  // shown after creation
+  'https://myapp.infra.baraderodevlabs.ar',
+  'YOUR_ANON_KEY'                  // provision through an approved secure channel
 )
 ```
 
@@ -175,7 +177,7 @@ Each tenant uses ~250 MB RAM (rest + auth + storage containers). Shared services
 | [Getting Started](docs/getting-started.md) | Install on a fresh server, first tenant |
 | [Configuration](docs/configuration.md) | All `.env` variables, `versions.json` reference |
 | [Managing Tenants](docs/managing-tenants.md) | Create, inspect, delete tenants via UI and CLI |
-| [HTTPS Setup](docs/https.md) | Caddy (auto-certs) and Nginx + Certbot |
+| [HTTPS Setup](docs/https.md) | Public Caddy and private Tailscale Serve |
 | [Backup & Restore](docs/backup-restore.md) | Database dumps, storage backups, migration |
 | [Architecture](docs/architecture.md) | How it works: containers, networking, JWT isolation |
 | [Local Development](docs/local-development.md) | Dev setup, API reference, adding features |
@@ -199,16 +201,9 @@ The upgrade pulls the new images, stops the old containers, and recreates them. 
 
 ## HTTPS / TLS
 
-For production, put Caddy or Nginx with Certbot in front:
-
-```bash
-# Example with Caddy (add caddy service to docker-compose.yml)
-*.yourdomain.com {
-    reverse_proxy supabase-nginx:80
-}
-```
-
-See [`docs/https.md`](docs/https.md) for a step-by-step guide.
+See [`docs/https.md`](docs/https.md) for the public and private ingress
+requirements. HTTPS, tailnet policy, DNS and firewall setup are external
+prerequisites and are not configured by this repository.
 
 ---
 
