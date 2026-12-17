@@ -14,6 +14,10 @@ control_network=sf-h4-ci-control
 containers=(sf-h4-ci-admin sf-h4-ci-db sf-h4-ci-peer sf-h4-ci-control)
 policy=
 installed=0
+h4_config_ready=0
+h4_rules_ready=0
+bridge_rules=
+routed_rules=
 dnat_owned=0
 db_connection_result="Database connection test not yet attempted."
 
@@ -35,9 +39,163 @@ done
 # shellcheck source=/dev/null
 source "$H4_TRACE_HOOK"
 
+recovery_diagnostics() {
+  local name
+  echo "=== Docker recovery diagnostics ===" >&2
+  for name in docker.service docker.socket supafleet-admin-firewall.service; do
+    echo "--- $name ---" >&2
+    systemctl status --no-pager -l "$name" >&2 || echo "Status unavailable or unit not active: $name." >&2
+  done
+  journalctl --no-pager -n 100 -u docker.service -u docker.socket \
+    -u supafleet-admin-firewall.service >&2 || echo "Failed to read recovery journal." >&2
+  echo "--- Restored policy and validation ---" >&2
+  cat "$policy" >&2 || echo "Failed to read the test policy." >&2
+  cmp -s "$root/deploy/systemd/admin-isolation.nft" "$policy" ||
+    echo "Test policy does not match the repository policy." >&2
+  for name in "bridge supafleet_admin_bridge" "inet supafleet_admin_routed"; do
+    echo "--- H4 table $name ---" >&2
+    nft -a list table $name >&2 || echo "H4 table unavailable: $name." >&2
+  done
+}
+
+restore_policy() {
+  if ! cp "$root/deploy/systemd/admin-isolation.nft" "$policy" ||
+     ! cmp -s "$root/deploy/systemd/admin-isolation.nft" "$policy"; then
+    echo "Failed to restore or verify the test firewall policy." >&2
+    return 1
+  fi
+}
+
+verify_h4_config() {
+  [[ -f "$unit" && -f "$dropin" ]] &&
+    sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" \
+      "$root/deploy/systemd/supafleet-admin-firewall.service" | cmp -s "$unit" - &&
+    sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" \
+      "$root/deploy/systemd/docker.service.d/supafleet-admin-firewall.conf" | cmp -s "$dropin" -
+}
+
+write_h4_config() {
+  local target source tmp
+  mkdir -p "$(dirname "$dropin")" || return 1
+  for target in "$unit" "$dropin"; do
+    if [[ "$target" == "$unit" ]]; then
+      source=$root/deploy/systemd/supafleet-admin-firewall.service
+    else
+      source=$root/deploy/systemd/docker.service.d/supafleet-admin-firewall.conf
+    fi
+    if ! sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$source" | cmp -s "$target" -; then
+      tmp=$(mktemp "${target}.XXXXXX") || return 1
+      if ! sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$source" > "$tmp" ||
+         ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp" || echo "Failed to remove temporary H4 configuration: $tmp" >&2
+        return 1
+      fi
+    fi
+  done
+  verify_h4_config
+}
+
+capture_h4_rules() {
+  bridge_rules=$(nft -s -nn list table bridge supafleet_admin_bridge) &&
+    routed_rules=$(nft -s -nn list table inet supafleet_admin_routed) &&
+    [[ -n "$bridge_rules" && -n "$routed_rules" ]] || return 1
+  h4_rules_ready=1
+}
+
+verify_h4_rules() {
+  local bridge routed
+  (( h4_rules_ready )) &&
+    bridge=$(nft -s -nn list table bridge supafleet_admin_bridge) &&
+    routed=$(nft -s -nn list table inet supafleet_admin_routed) &&
+    [[ "$bridge" == "$bridge_rules" && "$routed" == "$routed_rules" ]] || {
+      echo "H4 tables are missing or differ from the validated initial policy." >&2
+      return 1
+    }
+}
+
+unit_stopped() {
+  local state
+  state=$(systemctl show --property=ActiveState --value "$1") &&
+    [[ "$state" == inactive || "$state" == failed ]]
+}
+
+stop_docker() {
+  systemctl stop docker.service docker.socket &&
+    unit_stopped docker.service && unit_stopped docker.socket
+}
+
+remove_h4_tables() {
+  local family table tables
+  for family in bridge inet; do
+    if [[ "$family" == bridge ]]; then table=supafleet_admin_bridge; else table=supafleet_admin_routed; fi
+    tables=$(nft list tables "$family") || return 1
+    if grep -Fxq "table $family $table" <<< "$tables"; then
+      nft delete table "$family" "$table" || return 1
+    fi
+  done
+}
+
+rebuild_h4() {
+  if ! stop_docker ||
+     ! systemctl stop supafleet-admin-firewall.service ||
+     ! unit_stopped supafleet-admin-firewall.service ||
+     ! remove_h4_tables ||
+     ! nft -c -f "$policy" ||
+     ! systemctl reset-failed supafleet-admin-firewall.service ||
+     ! timeout 30 systemctl start supafleet-admin-firewall.service ||
+     ! systemctl is-active --quiet supafleet-admin-firewall.service; then
+    echo "Failed to rebuild H4 with Docker stopped." >&2
+    return 1
+  fi
+  if (( ! h4_rules_ready )); then
+    capture_h4_rules || return 1
+  fi
+  verify_h4_rules
+}
+
+recover_docker() {
+  if ! restore_policy || ! verify_h4_config; then
+    echo "Docker recovery requires a valid H4 policy and configuration." >&2
+  elif { systemctl is-active --quiet supafleet-admin-firewall.service && verify_h4_rules; } || rebuild_h4; then
+    if systemctl reset-failed docker.socket docker.service supafleet-admin-firewall.service &&
+       systemctl is-active --quiet supafleet-admin-firewall.service &&
+       verify_h4_rules &&
+       timeout 30 systemctl start docker.socket &&
+       timeout 60 systemctl start docker.service &&
+       systemctl is-active --quiet docker.socket &&
+       systemctl is-active --quiet docker.service &&
+       systemctl is-active --quiet supafleet-admin-firewall.service &&
+       verify_h4_rules &&
+       timeout 30 bash -c 'until timeout 3 docker info >/dev/null 2>&1; do sleep 0.5; done'; then
+      return 0
+    fi
+  fi
+  echo "Docker recovery with H4 active failed; stopping Docker." >&2
+  stop_docker || echo "Failed to stop Docker and its socket after recovery failure." >&2
+  recovery_diagnostics
+  return 1
+}
+
+rollback_h4_teardown() {
+  local rollback_result=0
+  stop_docker || { echo "Rollback could not stop Docker and its socket." >&2; rollback_result=1; }
+  restore_policy || { echo "Rollback could not restore the policy." >&2; rollback_result=1; }
+  write_h4_config || { echo "Rollback could not restore H4 configuration." >&2; rollback_result=1; }
+  systemctl daemon-reload || { echo "Rollback daemon-reload failed." >&2; rollback_result=1; }
+  if (( ! rollback_result )); then
+    rebuild_h4 || { echo "Rollback could not rebuild H4." >&2; rollback_result=1; }
+  fi
+  if (( rollback_result )); then
+    echo "H4 teardown rollback failed; Docker will not be restarted." >&2
+    recovery_diagnostics
+    return 1
+  fi
+}
+
 cleanup() {
-  local result=$? name tables cleanup_result=0 preserve_policy=0
-  trap - EXIT INT TERM
+  local result=$? name tables existing cleanup_result=0 preserve_policy=0 fixture_result=0 teardown_result=0
+  trap - EXIT
+  trap ':' INT TERM
   set +e
   trace_stop || { echo "H4 trace cleanup failed." >&2; cleanup_result=1; }
   if (( dnat_owned )); then
@@ -51,19 +209,31 @@ cleanup() {
     fi
   fi
   if (( installed )); then
+    if (( ! h4_config_ready || ! h4_rules_ready )); then
+      echo "H4 installation was incomplete; restoring it without starting Docker." >&2
+      rollback_h4_teardown || echo "H4 configuration could not be fully restored." >&2
+      cleanup_result=1
+      preserve_policy=1
+    elif ! recover_docker; then
+      echo "Preserving H4 configuration because Docker recovery failed." >&2
+      cleanup_result=1
+      preserve_policy=1
+    fi
     if (( result != 0 )); then
       echo "=== H4 failure diagnostics ===" >&2
       echo "$db_connection_result" >&2
       echo "--- Links ---" >&2
       ip -br link >&2
-      for name in "$network" "$control_network"; do
-        if docker network inspect "$name" >/dev/null 2>&1; then
-          echo "--- Docker network $name ---" >&2
-          docker network inspect "$name" >&2
-        fi
-      done
-      echo "--- Database DNS resolution for admin ---" >&2
-      timeout 5 docker exec sf-h4-ci-db getent hosts admin >&2
+      if (( ! preserve_policy )); then
+        for name in "$network" "$control_network"; do
+          if docker network inspect "$name" >/dev/null 2>&1; then
+            echo "--- Docker network $name ---" >&2
+            docker network inspect "$name" >&2
+          fi
+        done
+        echo "--- Database DNS resolution for admin ---" >&2
+        timeout 5 docker exec sf-h4-ci-db getent hosts admin >&2
+      fi
       echo "--- H4 bridge table and counters ---" >&2
       nft -a list table bridge supafleet_admin_bridge >&2
       nft -a list counter bridge supafleet_admin_bridge blocked_ipv4 >&2
@@ -74,33 +244,53 @@ cleanup() {
       echo "--- Complete nftables ruleset ---" >&2
       nft -a list ruleset >&2
     fi
-    for name in "${containers[@]}"; do
-      if docker inspect "$name" >/dev/null 2>&1; then
-        docker rm -f "$name" >/dev/null || cleanup_result=1
+    if (( ! preserve_policy )); then
+      for name in "${containers[@]}"; do
+        if ! existing=$(docker ps -aq --filter "name=^/${name}$"); then
+          echo "Failed to check test container $name." >&2
+          fixture_result=1
+        elif [[ -n "$existing" ]]; then
+          docker rm -f "$name" >/dev/null || fixture_result=1
+        fi
+      done
+      for name in "$network" "$control_network"; do
+        if ! existing=$(docker network ls --filter "name=^${name}$" --format '{{.Name}}'); then
+          echo "Failed to check test network $name." >&2
+          fixture_result=1
+        elif [[ -n "$existing" ]]; then
+          docker network rm "$name" >/dev/null || fixture_result=1
+        fi
+      done
+      if (( fixture_result )); then
+        echo "Failed to remove test resources; preserving H4 configuration." >&2
+        cleanup_result=1
+        preserve_policy=1
       fi
-    done
-    for name in "$network" "$control_network"; do
-      if docker network inspect "$name" >/dev/null 2>&1; then
-        docker network rm "$name" >/dev/null || cleanup_result=1
+    fi
+    if (( ! preserve_policy )); then
+      if ! restore_policy ||
+         ! verify_h4_config ||
+         ! systemctl is-active --quiet supafleet-admin-firewall.service ||
+         ! verify_h4_rules ||
+         ! stop_docker ||
+         ! systemctl stop supafleet-admin-firewall.service ||
+         ! unit_stopped supafleet-admin-firewall.service ||
+         ! remove_h4_tables ||
+         ! rm -f "$dropin" ||
+         ! rm -f "$unit" ||
+         ! rm -f "$policy" ||
+         ! systemctl daemon-reload; then
+        teardown_result=1
       fi
-    done
-    if systemctl stop docker.service docker.socket && ! systemctl is-active --quiet docker.service; then
-      rm -f "$dropin" || cleanup_result=1
-      systemctl stop supafleet-admin-firewall.service || cleanup_result=1
-      rm -f "$unit" || cleanup_result=1
-      systemctl daemon-reload || cleanup_result=1
-      if nft list table bridge supafleet_admin_bridge >/dev/null 2>&1; then
-        nft delete table bridge supafleet_admin_bridge || cleanup_result=1
+      if (( teardown_result )); then
+        echo "H4 teardown failed; restoring H4 without restarting Docker." >&2
+        rollback_h4_teardown || echo "H4 configuration could not be fully restored." >&2
+        cleanup_result=1
+        preserve_policy=1
+      else
+        policy=
+        echo "H4 teardown completed; Docker remains stopped."
       fi
-      if nft list table inet supafleet_admin_routed >/dev/null 2>&1; then
-        nft delete table inet supafleet_admin_routed || cleanup_result=1
-      fi
-      systemctl reset-failed docker.service || cleanup_result=1
-      systemctl start docker.service || cleanup_result=1
-    else
-      echo "Could not stop Docker; preserving the isolation rules and unit." >&2
-      cleanup_result=1
-      preserve_policy=1
     fi
   fi
   if [[ -n "$policy" ]] && (( ! preserve_policy )); then rm -f "$policy" || cleanup_result=1; fi
@@ -116,16 +306,26 @@ trap 'exit 143' TERM
 
 echo "=== Install H4 firewall and start Docker ==="
 policy=$(mktemp "${RUNNER_TEMP:?}/supafleet-h4-policy.XXXXXX")
-cp "$root/deploy/systemd/admin-isolation.nft" "$policy"
+restore_policy
+for family in bridge inet; do
+  tables=$(nft list tables "$family")
+  if [[ "$family" == bridge ]]; then table=supafleet_admin_bridge; else table=supafleet_admin_routed; fi
+  if grep -Fxq "table $family $table" <<< "$tables"; then
+    echo "H4 table unexpectedly exists before policy validation: $family $table." >&2
+    exit 1
+  fi
+done
+nft -c -f "$policy"
 systemctl stop docker.service docker.socket
 installed=1
 mkdir -p "$(dirname "$dropin")"
 sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$root/deploy/systemd/supafleet-admin-firewall.service" > "$unit"
 sed "s|/etc/supafleet/admin-isolation.nft|$policy|g" "$root/deploy/systemd/docker.service.d/supafleet-admin-firewall.conf" > "$dropin"
 systemctl daemon-reload
+h4_config_ready=1
 systemctl start docker.service
-nft list table bridge supafleet_admin_bridge >/dev/null
-nft list table inet supafleet_admin_routed >/dev/null
+capture_h4_rules
+verify_h4_rules
 
 create_network_and_containers() {
   docker network create --driver bridge --opt com.docker.network.bridge.name=sfadmin0 \
@@ -330,7 +530,7 @@ if systemctl is-active --quiet docker.service; then
   exit 1
 fi
 systemctl stop supafleet-admin-firewall.service
-systemctl reset-failed docker.service supafleet-admin-firewall.service
+systemctl reset-failed docker.socket docker.service supafleet-admin-firewall.service
 systemctl start docker.socket
 if timeout 30 docker info >/dev/null 2>&1; then
   echo "Socket activation started Docker despite an invalid firewall policy." >&2
@@ -341,9 +541,7 @@ if systemctl is-active --quiet docker.service; then
   exit 1
 fi
 echo "=== Restore firewall policy and verify isolation ==="
-cp "$root/deploy/systemd/admin-isolation.nft" "$policy"
-systemctl reset-failed docker.service supafleet-admin-firewall.service
-docker info >/dev/null
+recover_docker
 docker start sf-h4-ci-db sf-h4-ci-admin sf-h4-ci-peer >/dev/null
 for _ in {1..90}; do
   if docker exec sf-h4-ci-db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 &&
